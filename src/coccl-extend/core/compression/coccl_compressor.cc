@@ -1,6 +1,7 @@
 #include "core/compression/coccl_compressor_runtime.h"
 #include "core/compression/coccl_compressor_internal.h"
 
+#include "core/tuning/coccl_autotune.h"
 #include "core/config/coccl_config.h"
 #include "core/training/coccl_training_assist.h"
 #include "comm.h"
@@ -9,6 +10,7 @@
 
 #include <cuda_runtime.h>
 #include <pthread.h>
+#include <stdlib.h>
 
 #include <array>
 #include <map>
@@ -319,6 +321,17 @@ ncclResult_t cocclCompressorRuntimeInit(const ncclComm_t comm) {
   if (!configReady) return ncclSuccess;
 
   cocclTrainingAssistRegister(comm);
+
+  // Deviation from 2.27: we profile the global autotune models at comm init
+  // (once per process, first comm only) instead of lazily from the enqueue
+  // path. Our autotune still measures per-call; moving this into the hot path
+  // is part of M4. Keeping the init-time call preserves the frozen baseline.
+  const ncclResult_t autotuneResult =
+      cocclAutotuneEnsureGlobalModels(comm);
+  if (autotuneResult != ncclSuccess && comm->rank == 0) {
+    WARN("COCCL autotune profiling failed with %d; using heuristics",
+         autotuneResult);
+  }
   return ncclSuccess;
 }
 

@@ -158,13 +158,16 @@ __global__ void __launch_bounds__(1024) dequant_reduce_quant(int8_t* reduced_dat
     const int64_t base_offset_out = block_offset_out + elem_offset_out;
     const int stride_out = tb.group_dim().x * elems_per_out;
 
+    // Used only when SDP4BIT_FAST_RNG=1; dead code otherwise.
+    uint32_t rng_key = static_cast<uint32_t>(clock()) +
+        static_cast<uint32_t>(threadIdx.x + blockDim.x * blockIdx.x);
 #pragma unroll
     for (int i = 0; i < totalChunks; i++) {
         const int64_t iter_offset = i * stride_out + base_offset_out;
         if (valid_group && i * stride_out + elem_offset_out < elems_per_out_group) {
             int8_t local_output[elems_per_out];
             quantize::_chunk<outNumBits, quantType>(
-                local_output, local_buffer + i * storage_values, params);
+                local_output, local_buffer + i * storage_values, params, rng_key);
             const int64_t quant_offset =
                 iter_offset / elems_per_out_group * parameter_bytes +
                 parameter_bytes;

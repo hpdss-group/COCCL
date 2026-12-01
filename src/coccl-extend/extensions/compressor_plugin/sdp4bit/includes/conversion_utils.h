@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #ifdef BF16_AVAILABLE
-#include <cuda_bf16.h>
+#include "hip_bf16_compat.h"
 #endif
 
 namespace conversion {

@@ -1,12 +1,31 @@
 
 #include "nccl.h"
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_fp16.h>
+#include <cuda_runtime.h>
+#include <hip/hip_common.h>
+#include <hip/amd_detail/amd_hip_bf16.h>
+typedef __hip_bfloat162 __nv_bfloat162;
+typedef __hip_bfloat16 __nv_bfloat16;
+#else
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#endif
 #include <stdio.h>
 #include <cmath>
 #include <limits>
 #include "reduce_extend_kernel.h"
+
+// HIP's compiler assumes a 256-thread block unless launch bounds say otherwise,
+// but every kernel in this file is dispatched with up to 1024 threads (see the
+// launchers at the bottom). CUDA's default is already 1024, so this only
+// matters on the ROCm build.
+#if defined(__HIP_PLATFORM_AMD__)
+#define COCCL_REDUCE_LAUNCH_BOUNDS __launch_bounds__(1024)
+#else
+#define COCCL_REDUCE_LAUNCH_BOUNDS
+#endif
 
 
 template<typename T>
@@ -32,6 +51,9 @@ __device__ inline half getInfinity<half>(){
     return __float2half(INFINITY);
 }
 
+// HIP already provides float atomicMin/atomicMax overloads; redefining them as
+// static functions conflicts with those declarations.
+#if !defined(__HIP_PLATFORM_AMD__)
 __device__ static float atomicMin(float* address, float val)
 {
     int* address_as_i = (int*) address;
@@ -48,7 +70,7 @@ __device__ static float atomicMax(float* address, float val)
 {
     int* address_as_i = (int*) address;
     int old = *address_as_i, assumed;
-    
+
     do {
     assumed = old;
     old = ::atomicCAS(address_as_i, assumed,
@@ -56,6 +78,7 @@ __device__ static float atomicMax(float* address, float val)
     } while (assumed != old);
     return __int_as_float(old);
 }
+#endif
 
 template<typename T>
 __device__ void warpReduce(volatile T* smin, volatile T* smax, const int tid, const int blockSize){
@@ -120,7 +143,7 @@ __device__ void warpShuffleMinMax(T &localMin, T &localMax, unsigned int mask, i
 }
 
 template<typename T, size_t blockSize>
-__global__ void 
+__global__ void COCCL_REDUCE_LAUNCH_BOUNDS
 maxMinBlockReduce(const void* input, const size_t chunkCount, void* output, const size_t compChunkCount){
     // extern __shared__  unsigned char smem[];
     __shared__ T smem[2 * blockSize];
@@ -217,7 +240,7 @@ maxMinBlockReduce(const void* input, const size_t chunkCount, void* output, cons
 }
 
 template <typename T>
-__global__ void 
+__global__ void COCCL_REDUCE_LAUNCH_BOUNDS
 reduceColl(const void *input1, const void *input2, void *output, size_t inputCount) {
     int idx = threadIdx.x + blockIdx.x * blockDim.x;
     T* inputbuff1 = (T*)input1;
@@ -230,7 +253,7 @@ reduceColl(const void *input1, const void *input2, void *output, size_t inputCou
 }
 
 template <typename T>
-__global__ void InitMinMax(void* input, const size_t chunkCount, const size_t numChunk){
+__global__ void COCCL_REDUCE_LAUNCH_BOUNDS InitMinMax(void* input, const size_t chunkCount, const size_t numChunk){
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     uint8_t* inputbuff = (uint8_t*) input;
     if(idx < numChunk){
@@ -308,7 +331,7 @@ block_y_reduce(volatile T sdata[][blockDimY], unsigned int tidx, unsigned int ti
 }
 
 template<unsigned int blockDimX, unsigned int blockDimY, typename T>
-__global__ void reduceChunk(const void *input, int chunkCount, int numChunks, void* output) {
+__global__ void COCCL_REDUCE_LAUNCH_BOUNDS reduceChunk(const void *input, int chunkCount, int numChunks, void* output) {
     __shared__ float sdata[blockDimX][blockDimY];
     T* inputbuff = (T*)input;
     T* outputbuff = (T*)output;
@@ -337,7 +360,7 @@ __global__ void reduceChunk(const void *input, int chunkCount, int numChunks, vo
 }
 
 template<unsigned int blockDimX, unsigned int blockDimY, typename T>
-__global__ void reduceChunkInteger(
+__global__ void COCCL_REDUCE_LAUNCH_BOUNDS reduceChunkInteger(
     const void* input, int chunkCount, int numChunks, void* output) {
     __shared__ T sdata[blockDimX][blockDimY];
     const T* inputbuff = static_cast<const T*>(input);

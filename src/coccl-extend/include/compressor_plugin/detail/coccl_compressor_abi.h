@@ -8,8 +8,20 @@
 #include <stdio.h>
 #include <string.h>
 
+// The ABI keeps the CUDA spellings of the runtime types so one source tree
+// serves both vendors. Under RCCL, nccl.h already provides cudaError_t but not
+// cudaStream_t (library sources are hipified; plugins are not), so alias it
+// here rather than depending on the include order of the plugin headers.
+// 2.27 dropped this block for its CUDA-only tree; our DCU tree keeps it.
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP) || defined(__HIP__)
+#include <hip/hip_runtime.h>
+using cudaStream_t = hipStream_t;
+using cudaError_t = hipError_t;
+#endif
+
 // This is the only contract crossing the compressor shared-library boundary.
 // Keep it POD-only: the public C++ SDK adapts user code to these structures.
+// v9 (2.27): optional PipelineState execution tail + inputConfig for DRC.
 constexpr uint32_t COCCL_COMPRESSOR_ABI_VERSION = 9;
 constexpr uint32_t COCCL_COMPRESSOR_HOST_API_VERSION = 3;
 constexpr const char* COCCL_COMPRESSOR_ENTRY_SYMBOL =

@@ -7,12 +7,13 @@ COCCL_ROOT ?= ../../..
 BUILDDIR ?= $(abspath $(NCCLDIR)/build)
 SUBOBJDIR ?= $(BUILDDIR)/obj/coccl-extend/compressor_plugin
 CMAKE ?= cmake
-COCCL_CMAKE_JOBS ?= 8
-CUDA_HOME ?= $(if $(NVHPC_CUDA_HOME),$(NVHPC_CUDA_HOME),/usr/local/cuda)
+COCCL_CMAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 8)
 
-COCCL_CUDA_ARCHITECTURES ?= $(shell printf '%s\n' '$(NVCC_GENCODE)' | \
-	grep -oE 'code=sm_[0-9]+' | sed 's/code=sm_//' | sort -nu | paste -sd ';' -)
-COCCL_CUDA_ARCHITECTURES := $(if $(strip $(COCCL_CUDA_ARCHITECTURES)),$(strip $(COCCL_CUDA_ARCHITECTURES)),80)
+# Codec source tree and GPU arch. The codec is HIP-ported and lives outside
+# this repository; point DIETGPU_SRC_ROOT elsewhere if it is checked out
+# somewhere else.
+DIETGPU_SRC_ROOT ?= /root/dietgpu
+HIP_ARCH ?= gfx936
 
 OBJDIR := $(SUBOBJDIR)/dietgpu/cmake
 LIBDIR := $(SUBOBJDIR)/libcompress
@@ -25,12 +26,12 @@ dietgpu.configure:
 	@mkdir -p $(OBJDIR) $(LIBDIR)
 	$(CMAKE) -S . -B $(OBJDIR) \
 	  -DCMAKE_BUILD_TYPE=Release \
-	  -DCMAKE_CUDA_COMPILER=$(CUDA_HOME)/bin/nvcc \
+	  -DDIETGPU_SRC_ROOT=$(DIETGPU_SRC_ROOT) \
 	  -DCMAKE_LIBRARY_OUTPUT_DIRECTORY=$(abspath $(LIBDIR)) \
 	  -DCMAKE_ARCHIVE_OUTPUT_DIRECTORY=$(abspath $(OBJDIR)/lib) \
 	  -DCOCCL_INCLUDE_DIR=$(abspath $(COCCL_ROOT)/include) \
 	  -DCOCCL_NCCL_INCLUDE_DIR=$(abspath $(BUILDDIR)/include) \
-	  -DCOCCL_CUDA_ARCHITECTURES="$(COCCL_CUDA_ARCHITECTURES)"
+	  -DCMAKE_HIP_ARCHITECTURES=$(HIP_ARCH)
 
 dietgpu.build: dietgpu.configure
 	+$(CMAKE) --build $(OBJDIR) --target dietgpu \

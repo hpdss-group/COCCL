@@ -23,6 +23,39 @@ bool boundaryTemp(const cocclPipelinePlan& plan, int temp) {
   return temp == plan.inputStagingTemp || temp == plan.outputStagingTemp;
 }
 
+// Frame metadata is exchanged into the temp it describes, so it used to live at
+// the end of the temp's payload. Adjacent temps share overlapping bank windows
+// (the planner only bounds neighbours), so that slot could land inside another
+// temp's payload -- notably the ReduceScatter output the next call encodes.
+// Move every arena temp's metadata into a slab appended after the temp
+// windows; no temp or stage ever writes there.
+bool relocateFrameMetadata(cocclPipelinePlan* plan) {
+  size_t slab = 0;
+  for (int temp = 0; temp < plan->tempCount; ++temp) {
+    cocclPipelineTempPlan& item = plan->temps[temp];
+    if (item.frameMetadataBytes == 0 ||
+        item.storage != cocclPipelineRegisteredArena) {
+      continue;
+    }
+    size_t slot = 0;
+    size_t at = 0;
+    if (!cocclAlignPipelineBytes(item.frameMetadataBytes, &slot) ||
+        !cocclPipelineCheckedAdd(plan->registeredSliceBytes, slab, &at)) {
+      return false;
+    }
+    item.frameMetadataSliceOffset = at;
+    slab += slot;
+  }
+  if (slab != 0) {
+    size_t total = 0;
+    if (!cocclPipelineCheckedAdd(plan->registeredSliceBytes, slab, &total) ||
+        !cocclAlignPipelineBytes(total, &plan->registeredSliceBytes)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
                            cocclPipelinePlan* candidate) {
   *candidate = logical;
@@ -48,6 +81,7 @@ bool buildUnifiedWorkspace(const cocclPipelinePlan& logical, int depth,
     item.offset = temp % 2 == 0
         ? 0 : candidate->registeredSliceBytes - item.alignedBytes;
   }
+  if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,
                                     (size_t)depth,
                                     &candidate->registeredBytes)) {
@@ -111,6 +145,7 @@ bool buildSplitWorkspace(const cocclPipelinePlan& logical, int depth,
     item.offset = corePosition++ % 2 == 0
         ? 0 : candidate->registeredSliceBytes - item.alignedBytes;
   }
+  if (!relocateFrameMetadata(candidate)) return false;
   if (!cocclPipelineCheckedMultiply(candidate->registeredSliceBytes,
                                     (size_t)depth,
                                     &candidate->registeredBytes) ||
@@ -153,6 +188,7 @@ ncclResult_t addTemp(cocclPipelinePlan* plan, cocclPipelineTempRole role,
   temp.role = role;
   temp.payloadBytes = edge.bytes;
   temp.frameStrideBytes = edge.frameStrideBytes;
+  temp.frameMetadataSliceOffset = SIZE_MAX;
   temp.logicalBytes = edge.bytes;
   if (edge.framed) {
     if (!cocclAlignPipelineBytes(
@@ -335,9 +371,25 @@ ncclResult_t buildLogicalPlan(
     }
     plan->stageOutputCapacityBytes[stage] = output.bytes;
     const bool finalStage = stage + 1 == context->spec->stageCount;
+    // A single-slice Decompress can decode each gathered frame directly into
+    // the chunk owning it (runPermutedDecompress), so the staging buffer and
+    // the trailing unpackSlice copy are unnecessary. Keep both for depth > 1,
+    // where each slice only covers part of the output.
+    const bool directPermutedFinal =
+        finalStage &&
+        context->spec->stages[stage].kind == cocclPipelineStageDecompress &&
+        context->spec->outputLayout ==
+            cocclPipelineOutputHierarchicalAllGather &&
+        context->spec->outputChunkOwner != nullptr &&
+        slice.bytes == planning.stageContext.rawChunkBytes &&
+        output.logicalChunks ==
+            (size_t)planning.stageContext.nNodes *
+                (size_t)planning.stageContext.ranksPerNode &&
+        output.logicalChunks > 1;
     if (finalStage) {
-      if (context->spec->outputLayout != cocclPipelineOutputContiguous ||
-          (context->depth > 1 && output.logicalChunks > 1)) {
+      if (!directPermutedFinal &&
+          (context->spec->outputLayout != cocclPipelineOutputContiguous ||
+           (context->depth > 1 && output.logicalChunks > 1))) {
         NCCLCHECK(addTemp(plan, cocclPipelineTempOutputStaging,
                           output, &plan->outputStagingTemp));
         plan->stageOutputTemp[stage] = plan->outputStagingTemp;
@@ -599,6 +651,8 @@ static ncclResult_t preparePipeline(const cocclPipelineSpec* spec,
   context->stageContext.outputLayout = spec->outputLayout;
   context->stageContext.nNodes = 1;
   context->stageContext.ranksPerNode = 1;
+  context->stageContext.inputChunkPosition = spec->inputChunkPosition;
+  context->stageContext.outputChunkOwner = spec->outputChunkOwner;
   if (context->stageContext.inputLayout ==
           cocclPipelineInputHierarchicalSwizzle ||
       context->stageContext.outputLayout ==

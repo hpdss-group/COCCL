@@ -7,7 +7,8 @@
 #include "core/compression/coccl_compressor_runtime.h"
 #include "core/pipeline/coccl_pipeline.h"
 
-constexpr int kCocclPipelineExplicitStages = 8;
+// kCocclPipelineExplicitStages lives in coccl_pipeline.h: primitives size
+// their explicit stage arrays with it but do not include this header.
 constexpr int kCocclPipelinePhysicalStages = 10;
 constexpr int kCocclPipelineStageKindCount = 10;
 constexpr int kCocclPipelineMaxTemps = 9;
@@ -53,6 +54,8 @@ struct cocclPipelineStageContext {
   cocclPipelineOutputLayout outputLayout;
   int nNodes;
   int ranksPerNode;
+  const int* inputChunkPosition;
+  const int* outputChunkOwner;
   cocclCompressorScope compressorScope;
 };
 
@@ -85,6 +88,10 @@ struct cocclPipelineTempPlan {
   size_t alignedBytes;
   size_t payloadBytes;
   size_t frameMetadataOffset;
+  // Slice-relative offset of this temp's frame-metadata array when it lives in
+  // the dedicated slab past the temp windows; SIZE_MAX means it sits inside
+  // the temp itself (raw-ring storage).
+  size_t frameMetadataSliceOffset;
   size_t frameMetadataBytes;
   size_t frameStrideBytes;
   cocclPipelineTempStorage storage;
@@ -182,5 +189,6 @@ void cocclPipelineApplyReceivedFrame(
     const cocclPipelineStage& stage,
     const cocclCompressorFrameMetadata& metadata,
     cocclPipelineEdge* edge, const cocclPipelineStageOutput& output);
+
 
 #endif

@@ -3,8 +3,52 @@
 #include "checks.h"
 #include "core/config/coccl_config.h"
 
+#include <iterator>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 namespace coccl_buffer {
 namespace {
+
+bool reusable(LegacySlice* slice) {
+  if (slice->state == SliceState::Free) return true;
+  if (slice->state != SliceState::Pending) return false;
+
+  const cudaError_t status = cudaEventQuery(slice->doneEvent);
+  if (status == cudaSuccess) {
+    slice->state = SliceState::Free;
+    slice->pendingStream = nullptr;
+    return true;
+  }
+  return false;
+}
+
+bool reusableOnStream(LegacySlice* slice, cudaStream_t stream,
+                      bool allowPendingReuse) {
+  if (allowPendingReuse && slice->state == SliceState::Pending &&
+      slice->pendingStream == stream) {
+    return true;
+  }
+  return reusable(slice);
+}
+
+void mergeFreeSlices(LegacyBlock* block) {
+  for (auto current = block->slices.begin(); current != block->slices.end();) {
+    auto next = std::next(current);
+    if (next == block->slices.end()) break;
+    if (reusable(&*current) && reusable(&*next) &&
+        current->offset + current->bytes == next->offset) {
+      current->bytes += next->bytes;
+      if (next->doneEvent != nullptr) {
+        CUDACHECKIGNORE(cudaEventDestroy(next->doneEvent));
+      }
+      block->slices.erase(next);
+    } else {
+      ++current;
+    }
+  }
+}
 
 ncclResult_t ensureRegistration(LegacyBlock* block,
                                 ncclComm_t registeredComm,
@@ -34,8 +78,9 @@ ncclResult_t createBlock(CommBufferPool* pool, size_t bytes,
   block->capacity = blockBytes;
   NCCLCHECK(ncclMemAlloc(&block->ptr, blockBytes));
 
-  BufferSlice initial;
+  LegacySlice initial;
   initial.bytes = blockBytes;
+  initial.block = block.get();
   block->slices.push_back(initial);
 
   *result = block.get();
@@ -48,10 +93,10 @@ ncclResult_t createBlock(CommBufferPool* pool, size_t bytes,
 }
 
 ncclResult_t acquireFromBlock(LegacyBlock* block, size_t bytes,
-                              cudaStream_t stream,
+                              ncclComm_t ownerComm, cudaStream_t stream,
                               bool allowPendingReuse,
                               cocclBufferHandle* buffer) {
-  mergeFreeSlices(block->slices);
+  mergeFreeSlices(block);
   for (auto slice = block->slices.begin(); slice != block->slices.end();
        ++slice) {
     if (!reusableOnStream(&*slice, stream, allowPendingReuse) ||
@@ -59,12 +104,21 @@ ncclResult_t acquireFromBlock(LegacyBlock* block, size_t bytes,
       continue;
     }
 
-    splitFreeSlice(block->slices, slice, bytes);
+    const bool pendingReuse = slice->state == SliceState::Pending;
+    if (slice->bytes > bytes && !pendingReuse) {
+      LegacySlice remainder;
+      remainder.offset = slice->offset + bytes;
+      remainder.bytes = slice->bytes - bytes;
+      remainder.block = block;
+      slice->bytes = bytes;
+      block->slices.insert(std::next(slice), remainder);
+    }
 
     slice->state = SliceState::InUse;
     slice->pendingStream = nullptr;
     buffer->ptr = static_cast<char*>(block->ptr) + slice->offset;
     buffer->bytes = slice->bytes;
+    buffer->ownerComm = ownerComm;
     buffer->block = block;
     buffer->slice = &*slice;
     return ncclSuccess;
@@ -73,7 +127,7 @@ ncclResult_t acquireFromBlock(LegacyBlock* block, size_t bytes,
 }
 
 void rollback(cocclBufferHandle* buffer) {
-  BufferSlice* slice = static_cast<BufferSlice*>(buffer->slice);
+  LegacySlice* slice = static_cast<LegacySlice*>(buffer->slice);
   slice->state = SliceState::Free;
   *buffer = {};
 }
@@ -85,7 +139,7 @@ ncclResult_t releaseBlock(LegacyBlock* block) {
   }
   block->registrations.clear();
 
-  for (BufferSlice& slice : block->slices) {
+  for (LegacySlice& slice : block->slices) {
     if (slice.doneEvent != nullptr) {
       CUDACHECKGOTO(cudaEventDestroy(slice.doneEvent), ret, exit);
       slice.doneEvent = nullptr;
@@ -107,11 +161,10 @@ ncclResult_t legacyAcquire(CommBufferPool* pool, ncclComm_t registeredComm,
                            size_t bytes, cudaStream_t stream,
                            cocclBufferHandle* buffer) {
   for (auto& block : pool->blocks) {
-    const auto existing = block->registrations.find(registeredComm);
     const bool registered = registeredComm == nullptr ||
-        existing != block->registrations.end();
-    ncclResult_t ret = acquireFromBlock(block.get(), bytes, stream,
-                                        registered, buffer);
+        block->registrations.count(registeredComm) != 0;
+    ncclResult_t ret = acquireFromBlock(block.get(), bytes, pool->ownerComm,
+                                        stream, registered, buffer);
     if (ret == ncclSuccess) {
       ret = ensureRegistration(block.get(), registeredComm, registration);
       if (ret != ncclSuccess) rollback(buffer);
@@ -121,7 +174,7 @@ ncclResult_t legacyAcquire(CommBufferPool* pool, ncclComm_t registeredComm,
 
   LegacyBlock* block = nullptr;
   NCCLCHECK(createBlock(pool, bytes, &block));
-  NCCLCHECK(acquireFromBlock(block, bytes, stream, false,
+  NCCLCHECK(acquireFromBlock(block, bytes, pool->ownerComm, stream, false,
                              buffer));
   ncclResult_t ret = ensureRegistration(block, registeredComm, registration);
   if (ret != ncclSuccess) rollback(buffer);
@@ -136,10 +189,17 @@ ncclResult_t legacyRegister(cocclBufferHandle* buffer,
 }
 
 ncclResult_t legacyRelease(cocclBufferHandle* buffer, cudaStream_t stream) {
-  BufferSlice* slice = static_cast<BufferSlice*>(buffer->slice);
+  LegacySlice* slice = static_cast<LegacySlice*>(buffer->slice);
   LegacyBlock* block = static_cast<LegacyBlock*>(buffer->block);
   CUDACHECK(cudaSetDevice(block->cudaDev));
-  return releaseSlice(slice, stream);
+  if (slice->doneEvent == nullptr) {
+    CUDACHECK(cudaEventCreateWithFlags(&slice->doneEvent,
+                                       cudaEventDisableTiming));
+  }
+  CUDACHECK(cudaEventRecord(slice->doneEvent, stream));
+  slice->state = SliceState::Pending;
+  slice->pendingStream = stream;
+  return ncclSuccess;
 }
 
 ncclResult_t legacyDeregisterComm(CommBufferPool* pool, ncclComm_t comm) {

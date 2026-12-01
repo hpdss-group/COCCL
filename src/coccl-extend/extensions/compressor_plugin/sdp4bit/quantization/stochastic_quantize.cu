@@ -163,7 +163,11 @@ __global__ void cached_quantization(int8_t* __restrict__ output_data,
     const int64_t chunk_offset = padding_offset / elems_per_chunk_padding;
     const int64_t elem_offset_chunk = padding_offset % elems_per_chunk_padding;
     const int64_t base_offset = chunk_offset * elems_per_chunk + elem_offset_chunk;
-    const int stride = tb.size() * quantize::f_per_load;
+    // Per-group stride: `threads_per_group` (the compile-time template value)
+    // is the number of threads that cooperate on one group. `tb.size()` is the
+    // whole block, which can hold several groups (ROCm: a 129..256-element
+    // group only gets 32 threads, so one 256-thread block carries 8 groups).
+    const int stride = threads_per_group * quantize::f_per_load;
     const float* input_base = block_num < groups
         ? input_data + base_offset : input_data;
 
@@ -199,7 +203,7 @@ __global__ void cached_quantization(int8_t* __restrict__ output_data,
                         quant_type,                  \
                         unroll_factor,               \
                         internal_unroll_l,           \
-                        threads_per_group,           \
+                        tpg_launch,                  \
                         max_threads>                 \
         <<<grid, block, 0, stream>>>(output_data, params, input_data, groups, elems_per_group, elems_per_chunk, elems_per_chunk_padding);
 
@@ -207,7 +211,7 @@ __global__ void cached_quantization(int8_t* __restrict__ output_data,
     q_bits, quant_type, unroll_factor_in, internal_unroll_in, threads_per_group_in) \
     const int unroll_factor = unroll_factor_in;                                     \
     const int internal_unroll_l = internal_unroll_in;                               \
-    const int threads_per_group = threads_per_group_in;                             \
+    const int tpg_launch = threads_per_group_in;                                    \
     if (q_bits == 4) {                                                              \
         if (quant_type == quantize::Type::Asymmetric) {                             \
             LAUNCH_CACHED_QUANT_CALL(4, quantize::Type::Asymmetric)                 \
@@ -315,8 +319,17 @@ void launch_quant(int8_t* output_data,
     const int64_t elems_per_chunk_padding = (int64_t)groups_per_chunk * elems_per_group;
     const int groups = num_chunks * groups_per_chunk;
 
+    // ROCm: a 129..256-element group only needs 32 threads and a 257..4096
+    // element group 64, so a one-group block leaves half of the 64-lane
+    // wavefront idle. Pack `max_threads / threads_per_group` groups into one
+    // full block: each group then owns a whole 32/64-lane partition of a wave
+    // and its max is a warp-scope butterfly - no LDS round trip, no block
+    // barriers. 128/256-thread groups keep one group per block
+    // (`reduce::_block` only supports a single partition per block).
     const int groups_per_block =
-        is_subblock_schedule ? (max_threads + threads_per_group - 1) / threads_per_group : 1;
+        is_subblock_schedule
+            ? (max_threads + threads_per_group - 1) / threads_per_group
+            : (threads_per_group <= hw_warp_size ? max_threads / threads_per_group : 1);
     const int groups_launch = (groups_per_block + groups - 1) / groups_per_block;
 
     dim3 block(threads_per_group, groups_per_block);
@@ -342,8 +355,16 @@ void launch_quant(int8_t* output_data,
         }
     } else if (external_unroll == 1) {
         // 129 - 4096 elems
-        // (this can launch with 1-7 warps as well)
-        LAUNCH_CACHED_QUANT(num_bits, quant_type, 1, internal_unroll, max_threads);
+        // The template argument must be the real per-group width (32 or 64),
+        // not `max_threads`: it becomes the block's x-dimension and the width
+        // of the group reduction.
+        if (threads_per_group == 32) {
+            LAUNCH_CACHED_QUANT(num_bits, quant_type, 1, internal_unroll, 32);
+        } else if (threads_per_group == 64) {
+            LAUNCH_CACHED_QUANT(num_bits, quant_type, 1, internal_unroll, 64);
+        } else {
+            LAUNCH_CACHED_QUANT(num_bits, quant_type, 1, internal_unroll, max_threads);
+        }
     } else if (external_unroll == 2) {
         // 4097 - 8192 elems
         LAUNCH_CACHED_QUANT(num_bits, quant_type, 2, internal_unroll, max_threads);

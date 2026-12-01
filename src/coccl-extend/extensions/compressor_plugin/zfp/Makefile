@@ -11,6 +11,7 @@ CUDA_HOME ?= /usr/local/cuda
 NVCC_GENCODE ?= -gencode=arch=compute_80,code=sm_80
 
 CMAKE ?= cmake
+COCCL_CMAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 8)
 ZFP_BUILDDIR := $(SUBOBJDIR)/zfp/build
 ZFP_LIBDIR := $(SUBOBJDIR)/libcompress
 ZFP_SO := $(ZFP_LIBDIR)/libzfp.so
@@ -36,7 +37,7 @@ zfp.configure:
 	  -DCUDA_NVCC_FLAGS="$(NVCC_GENCODE)"
 
 zfp.build: zfp.configure
-	+$(CMAKE) --build $(ZFP_BUILDDIR) --target coccl_zfp_plugin --parallel 8
+	+$(CMAKE) --build $(ZFP_BUILDDIR) --target coccl_zfp_plugin --parallel $(COCCL_CMAKE_JOBS)
 	@test -f $(ZFP_SO)
 
 .PHONY: all zfp.configure zfp.build clean

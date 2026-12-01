@@ -7,6 +7,11 @@
 #include "nccl.h"
 #include "core/backend/coccl_backend_collectives.h"
 
+// Upper bound on the explicit stage list a primitive may build. The caller
+// sizes its stage array for this many entries so an appended Decompress stage
+// cannot overrun it.
+constexpr int kCocclPipelineExplicitStages = 8;
+
 enum cocclPipelineStageKind {
   cocclPipelineStageCompress = 0,
   cocclPipelineStageAllToAll = 1,
@@ -123,6 +128,12 @@ struct cocclPipelineSpec {
   cocclPipelineInputLayout inputLayout;
   cocclPipelineOutputLayout outputLayout =
       cocclPipelineOutputContiguous;
+  // Optional topology-derived chunk tables from cocclCommGetHierarchicalComms.
+  // When set they replace the rank arithmetic of the hierarchical layouts,
+  // which is only correct when ranks are mapped node-major. Both must be
+  // device-readable (the comm cache keeps them pinned and mapped).
+  const int* inputChunkPosition = nullptr;
+  const int* outputChunkOwner = nullptr;
 };
 
 ncclResult_t cocclRunPipeline(const cocclPipelineSpec* spec);

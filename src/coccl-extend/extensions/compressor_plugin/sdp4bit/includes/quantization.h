@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include <cuda_fp16.h>
+#include <hip/hip_fp16.h>
 #include "ds_kernel_utils.h"
 #include <vector>
 // #include <ATen/ATen.h>

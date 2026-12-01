@@ -380,7 +380,7 @@ DS_D_INLINE __half2 init<ROpType::Max>()
 }
 
 #ifdef BF16_AVAILABLE
-#include <cuda_bf16.h>
+#include "hip_bf16_compat.h"
 
 /* bfloat16 element reduce implementation */
 template <>
@@ -497,8 +497,12 @@ template <>
 DS_D_INLINE __nv_bfloat162 init<ROpType::Add>()
 {
 #ifdef __HIP_PLATFORM_AMD__
-    // Assuming AMD support for BF16
-    return __nv_bfloat162{_BFloat16_2{0x0000, 0x0000}};
+    // ROCm port: HIP has no _BFloat16_2, and brace-initializing the lanes with
+    // integer bit patterns would convert them as integers instead of raw bits.
+    // Bit-cast explicitly (same fix as reduction_utils.h in the DCU port).
+    union { unsigned int u; __nv_bfloat162 h; } v;
+    v.u = 0x00000000u;
+    return v.h;
 #else
     constexpr __nv_bfloat162_raw zero = {0x0000, 0x0000};  // Zero for BF16
     return __nv_bfloat162(zero);
@@ -509,8 +513,9 @@ template <>
 DS_D_INLINE __nv_bfloat162 init<ROpType::Min>()
 {
 #ifdef __HIP_PLATFORM_AMD__
-    // Assuming AMD support for BF16
-    return __nv_bfloat162{_BFloat16_2{0x7F80, 0x7F80}};
+    union { unsigned int u; __nv_bfloat162 h; } v;
+    v.u = 0x7F807F80u;
+    return v.h;
 #else
     constexpr __nv_bfloat162_raw inf = {0x7F80, 0x7F80};  // Positive infinity for BF16
     return __nv_bfloat162(inf);
@@ -521,8 +526,9 @@ template <>
 DS_D_INLINE __nv_bfloat162 init<ROpType::Max>()
 {
 #ifdef __HIP_PLATFORM_AMD__
-    // Assuming AMD support for BF16
-    return __nv_bfloat162{_BFloat16_2{0xFF80, 0xFF80}};
+    union { unsigned int u; __nv_bfloat162 h; } v;
+    v.u = 0xFF80FF80u;
+    return v.h;
 #else
     constexpr __nv_bfloat162_raw neg_inf = {0xFF80, 0xFF80};  // Negative infinity for BF16
     return __nv_bfloat162(neg_inf);
@@ -692,6 +698,54 @@ DS_D_INLINE void _warp(cg::thread_block_tile<hw_warp_size>& warp, T* data)
 }
 
 /*
+Runtime-width variants of `_warp` for ROCm/DCU.
+
+A wavefront is 64 lanes, but a block is allowed to be narrower (the quant
+scheduler launches one 32-thread block per group for 129..256-element groups).
+The compile-time butterfly would then exchange with lanes past the end of the
+block, whose value is undefined. These variants stop at the number of live
+lanes instead. `width` must be a power of two <= hw_warp_size.
+*/
+
+template <typename T, ROpType Op>
+DS_D_INLINE void _warp_width(cg::thread_block_tile<hw_warp_size>& warp, T* data, int width)
+{
+    for (int i = 1; i < width; i *= 2) {
+        data[0] = element<Op>(data[0], warp.shfl_xor(data[0], i));
+    }
+}
+
+template <typename T, ROpType Op1, ROpType Op2>
+DS_D_INLINE void _warp_width(cg::thread_block_tile<hw_warp_size>& warp, T* data, int width)
+{
+    for (int i = 1; i < width; i *= 2) {
+        data[0] = element<Op1>(data[0], warp.shfl_xor(data[0], i));
+        data[1] = element<Op2>(data[1], warp.shfl_xor(data[1], i));
+    }
+}
+
+template <typename T, ROpType Op1, ROpType Op2, ROpType Op3>
+DS_D_INLINE void _warp_width(cg::thread_block_tile<hw_warp_size>& warp, T* data, int width)
+{
+    for (int i = 1; i < width; i *= 2) {
+        data[0] = element<Op1>(data[0], warp.shfl_xor(data[0], i));
+        data[1] = element<Op2>(data[1], warp.shfl_xor(data[1], i));
+        data[2] = element<Op3>(data[2], warp.shfl_xor(data[2], i));
+    }
+}
+
+template <typename T, ROpType Op1, ROpType Op2, ROpType Op3, ROpType Op4>
+DS_D_INLINE void _warp_width(cg::thread_block_tile<hw_warp_size>& warp, T* data, int width)
+{
+    for (int i = 1; i < width; i *= 2) {
+        data[0] = element<Op1>(data[0], warp.shfl_xor(data[0], i));
+        data[1] = element<Op2>(data[1], warp.shfl_xor(data[1], i));
+        data[2] = element<Op3>(data[2], warp.shfl_xor(data[2], i));
+        data[3] = element<Op4>(data[3], warp.shfl_xor(data[3], i));
+    }
+}
+
+/*
 Implementation for primary block reduction that serves both `block` and
 `partitioned_block`.
 
@@ -712,13 +766,26 @@ DS_D_INLINE void _block(cg::thread_block& tb,
 
 #ifdef __HIP_PLATFORM_AMD__
     const int total_threads = blockDim.x * blockDim.y * blockDim.z;
-    const int running_warps = total_threads / hw_warp_size;
+    // A block may be narrower than a wavefront: the quant scheduler launches
+    // one 32-thread block per group when the group is 129..256 elements, while
+    // `partitioned_block` is instantiated with the compile-time `num_threads`
+    // (256) and calls into here. Round up so a partial wave still counts as a
+    // warp, where the old truncating division produced 0 -> no lane ever
+    // reloaded the partial maximum -> every lane kept init<Ops...>() (-inf for
+    // Max) -> scale = 7 / -inf = -0 -> the decoded output is NaN.
+    const int running_warps = (total_threads + hw_warp_size - 1) / hw_warp_size;
+    // Only this wavefront's live lanes participate in the butterfly.
+    const int live_lanes =
+        min(hw_warp_size, total_threads - _warp_rank() * hw_warp_size);
+
+    // Always perform warp-scope reduction
+    _warp_width<T, Ops...>(warp_arg, data, live_lanes);
 #else
     const int running_warps = warp_arg.meta_group_size();
-#endif
 
     // Always perform warp-scope reduction
     _warp<T, Ops...>(warp_arg, data);
+#endif
 
     // If max_warps == 1 let's skip the runtime check
     if (total_warps != 1) {

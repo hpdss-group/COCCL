@@ -21,6 +21,7 @@ enum cocclTrainingRole {
 
 struct cocclTrainingClassification {
   cocclTrainingRole role = cocclTrainingRoleUnknown;
+  cocclTrainingRole candidateRole = cocclTrainingRoleUnknown;
   double confidence = 0.0;
   double sizeConsistency = 0.0;
   double cycleSupport = 0.0;

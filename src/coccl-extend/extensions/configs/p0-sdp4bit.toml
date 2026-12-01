@@ -1,0 +1,62 @@
+# COCCL P0 configuration (ROCm / RCCL branch) -- SDP4Bit correctness version.
+#
+# Differences from p0-raw.toml: the real SDP4Bit 4-bit compressor is used for
+# every collective, so the compressed data path is exercised end to end.  This
+# is the correctness configuration: autotune is still disabled and the
+# algorithm is pinned, pipeline depth stays 1.
+#
+# Rollback: COCCL_ENABLE=0, or switch back to p0-raw.toml.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "oneshot"
+all_reduce_algorithm = "oneshot"
+reduce_scatter_algorithm = "oneshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["raw", "sdp4bit"]
+library_path = "/root/rcoccl-commTest-2.22.3/build-dtk2604/coccl_plugins"
+
+[normal.all_reduce.default]
+compressor = "sdp4bit"
+
+[normal.all_reduce.default.config]
+groupCount = 128
+quantBits = 4
+quantType = "Symmetric"
+hadamard = false
+
+[normal.reduce_scatter.default]
+compressor = "sdp4bit"
+
+[normal.reduce_scatter.default.config]
+groupCount = 128
+quantBits = 4
+quantType = "Symmetric"
+hadamard = false
+
+[normal.all_gather.default]
+compressor = "sdp4bit"
+
+[normal.all_gather.default.config]
+groupCount = 128
+quantBits = 4
+quantType = "Symmetric"
+
+[normal.all_to_all.default]
+compressor = "sdp4bit"
+
+[normal.all_to_all.default.config]
+groupCount = 128
+quantBits = 4
+quantType = "Symmetric"
+
+[normal.sendrecv.default]
+compressor = "raw"

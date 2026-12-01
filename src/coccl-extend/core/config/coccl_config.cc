@@ -494,37 +494,79 @@ bool parsePipeline(const toml::table& root, cocclConfig* config,
                    std::string* error) {
   const toml::table* pipeline = optionalTable(root, "pipeline", "root", error);
   if (pipeline == nullptr) return error == nullptr || error->empty();
-  if (!validateKeys(*pipeline, {"depth"}, "pipeline", error)) return false;
-  const toml::node* depth = pipeline->get("depth");
-  if (depth == nullptr) return true;
-  if (auto value = depth->value<std::string>()) {
-    if (*value != "auto") {
-      return fail(error, "pipeline.depth must be 'auto' or an integer in [1, 16]");
-    }
-    config->pipeline.autoDepth = true;
-    return true;
+  if (!validateKeys(*pipeline, {"depth", "batch_enabled"}, "pipeline",
+                    error)) {
+    return false;
   }
-  return readInt(*pipeline, "depth", &config->pipeline.depth,
-                 kCocclMinPipelineDepth, kCocclMaxPipelineDepth, "pipeline",
-                 error);
+  bool depthOk = true;
+  const toml::node* depth = pipeline->get("depth");
+  if (depth != nullptr) {
+    if (auto value = depth->value<std::string>()) {
+      if (*value != "auto") {
+        return fail(error,
+                    "pipeline.depth must be 'auto' or an integer in [1, 16]");
+      }
+      config->pipeline.autoDepth = true;
+    } else {
+      depthOk = readInt(*pipeline, "depth", &config->pipeline.depth,
+                        kCocclMinPipelineDepth, kCocclMaxPipelineDepth,
+                        "pipeline", error);
+    }
+  }
+  return depthOk &&
+         readBool(*pipeline, "batch_enabled", &config->pipeline.batchEnabled,
+                  "pipeline", error);
 }
 
 bool parseBuffer(const toml::table& root, cocclConfig* config,
                  std::string* error) {
   const toml::table* buffer = optionalTable(root, "buffer", "root", error);
   if (buffer == nullptr) return error == nullptr || error->empty();
-  return validateKeys(*buffer,
-                      {"pool_limit_bytes", "legacy_block_bytes",
-                       "physical_chunk_bytes"},
-                      "buffer", error) &&
-         readSize(*buffer, "pool_limit_bytes", &config->buffer.poolLimitBytes,
-                  "buffer", error) &&
-         readSize(*buffer, "legacy_block_bytes",
-                  &config->buffer.legacyBlockBytes, "buffer", error) &&
-         readSize(*buffer, "physical_chunk_bytes",
-                  &config->buffer.physicalChunkBytes, "buffer", error) &&
-         (config->buffer.physicalChunkBytes > 0 ||
-          fail(error, "buffer.physical_chunk_bytes must be greater than zero"));
+  if (!validateKeys(*buffer,
+                    {"backend", "pool_limit_bytes", "legacy_block_bytes",
+                     "physical_chunk_bytes", "map_chunk_bytes",
+                     "retention_high_bytes", "retention_target_bytes"},
+                    "buffer", error) ||
+      !readSize(*buffer, "pool_limit_bytes", &config->buffer.poolLimitBytes,
+                "buffer", error) ||
+      !readSize(*buffer, "legacy_block_bytes",
+                &config->buffer.legacyBlockBytes, "buffer", error) ||
+      !readSize(*buffer, "physical_chunk_bytes",
+                &config->buffer.physicalChunkBytes, "buffer", error) ||
+      !readSize(*buffer, "map_chunk_bytes",
+                &config->buffer.mapChunkBytes, "buffer", error) ||
+      !readSize(*buffer, "retention_high_bytes",
+                &config->buffer.retentionHighBytes, "buffer", error) ||
+      !readSize(*buffer, "retention_target_bytes",
+                &config->buffer.retentionTargetBytes, "buffer", error)) {
+    return false;
+  }
+
+  std::string backend;
+  if (!readString(*buffer, "backend", &backend, false, "buffer", error)) {
+    return false;
+  }
+  if (backend.empty() || backend == "legacy") {
+    config->buffer.backend = cocclBufferBackend::Legacy;
+  } else if (backend == "vmm") {
+    config->buffer.backend = cocclBufferBackend::Vmm;
+  } else if (backend == "auto") {
+    config->buffer.backend = cocclBufferBackend::Auto;
+  } else if (backend == "eager") {
+    config->buffer.backend = cocclBufferBackend::Eager;
+  } else {
+    return fail(error,
+                "buffer.backend must be 'legacy', 'vmm', 'auto' or 'eager'");
+  }
+
+  if (config->buffer.physicalChunkBytes == 0) {
+    return fail(error,
+                "buffer.physical_chunk_bytes must be greater than zero");
+  }
+  if (config->buffer.mapChunkBytes == 0) {
+    return fail(error, "buffer.map_chunk_bytes must be greater than zero");
+  }
+  return true;
 }
 
 bool parseAutotune(const toml::table& root, cocclConfig* config,
@@ -533,8 +575,8 @@ bool parseAutotune(const toml::table& root, cocclConfig* config,
   if (autotune == nullptr) return error == nullptr || error->empty();
   if (!validateKeys(*autotune,
                     {"enabled", "profile_min_bytes", "profile_max_bytes",
-                     "warmup", "iterations", "reduce_scatter_algorithm",
-                     "all_reduce_algorithm", "all_gather_algorithm"},
+                     "warmup", "iterations", "all_gather_algorithm",
+                     "reduce_scatter_algorithm", "all_reduce_algorithm"},
                     "autotune", error) ||
       !readBool(*autotune, "enabled", &config->autotune.enabled, "autotune",
                 error) ||
@@ -557,8 +599,8 @@ bool parseAutotune(const toml::table& root, cocclConfig* config,
   std::string ag = "auto";
   std::string rs = "auto";
   std::string ar = "auto";
-  if (!readString(*autotune, "all_gather_algorithm", &ag, false,
-                  "autotune", error) ||
+  if (!readString(*autotune, "all_gather_algorithm", &ag, false, "autotune",
+                  error) ||
       !readString(*autotune, "reduce_scatter_algorithm", &rs, false,
                   "autotune", error) ||
       !readString(*autotune, "all_reduce_algorithm", &ar, false, "autotune",
@@ -654,55 +696,59 @@ cocclEffectiveCompressorScope cocclEffectiveCompressorScopeFor(
 
 cocclConfigPolicyList cocclEnumeratePolicies(const cocclConfig& config) {
   return {{
-      {"normal.all_gather",
+      {cocclConfigPolicyId::NormalAllGather, "normal.all_gather",
        cocclRuntimeMode::Normal, cocclPolicyScope::Normal,
        cocclDefaultPolicy(cocclOperation::AllGather),
        &config.normal.allGather},
-      {"normal.reduce_scatter",
+      {cocclConfigPolicyId::NormalReduceScatter, "normal.reduce_scatter",
        cocclRuntimeMode::Normal, cocclPolicyScope::Normal,
        cocclDefaultPolicy(cocclOperation::ReduceScatter),
        &config.normal.reduceScatter},
-      {"normal.all_reduce",
+      {cocclConfigPolicyId::NormalAllReduce, "normal.all_reduce",
        cocclRuntimeMode::Normal, cocclPolicyScope::Normal,
        cocclDefaultPolicy(cocclOperation::AllReduce),
        &config.normal.allReduce},
-      {"normal.all_to_all",
+      {cocclConfigPolicyId::NormalAllToAll, "normal.all_to_all",
        cocclRuntimeMode::Normal, cocclPolicyScope::Normal,
        cocclDefaultPolicy(cocclOperation::AllToAll),
        &config.normal.allToAll},
-      {"normal.sendrecv",
+      {cocclConfigPolicyId::NormalSendRecv, "normal.sendrecv",
        cocclRuntimeMode::Normal, cocclPolicyScope::Normal,
        cocclDefaultPolicy(cocclOperation::SendRecv),
        &config.normal.sendRecv},
-      {"training.dp.all_gather",
+      {cocclConfigPolicyId::TrainingDpAllGather, "training.dp.all_gather",
        cocclRuntimeMode::Training, cocclPolicyScope::DataParallel,
        cocclDefaultPolicy(cocclOperation::AllGather),
        &config.trainingPolicies.dataParallel.allGather},
-      {"training.dp.reduce_scatter", cocclRuntimeMode::Training,
+      {cocclConfigPolicyId::TrainingDpReduceScatter,
+       "training.dp.reduce_scatter", cocclRuntimeMode::Training,
        cocclPolicyScope::DataParallel,
        cocclDefaultPolicy(cocclOperation::ReduceScatter),
        &config.trainingPolicies.dataParallel.reduceScatter},
-      {"training.dp.all_reduce",
+      {cocclConfigPolicyId::TrainingDpAllReduce, "training.dp.all_reduce",
        cocclRuntimeMode::Training, cocclPolicyScope::DataParallel,
        cocclDefaultPolicy(cocclOperation::AllReduce),
        &config.trainingPolicies.dataParallel.allReduce},
-      {"training.tp.all_gather",
+      {cocclConfigPolicyId::TrainingTpAllGather, "training.tp.all_gather",
        cocclRuntimeMode::Training, cocclPolicyScope::TensorParallel,
        cocclDefaultPolicy(cocclOperation::AllGather),
        &config.trainingPolicies.tensorParallel.allGather},
-      {"training.tp.reduce_scatter", cocclRuntimeMode::Training,
+      {cocclConfigPolicyId::TrainingTpReduceScatter,
+       "training.tp.reduce_scatter", cocclRuntimeMode::Training,
        cocclPolicyScope::TensorParallel,
        cocclDefaultPolicy(cocclOperation::ReduceScatter),
        &config.trainingPolicies.tensorParallel.reduceScatter},
-      {"training.tp.all_reduce",
+      {cocclConfigPolicyId::TrainingTpAllReduce, "training.tp.all_reduce",
        cocclRuntimeMode::Training, cocclPolicyScope::TensorParallel,
        cocclDefaultPolicy(cocclOperation::AllReduce),
        &config.trainingPolicies.tensorParallel.allReduce},
-      {"training.pp.sendrecv.forward", cocclRuntimeMode::Training,
+      {cocclConfigPolicyId::TrainingPpSendRecvForward,
+       "training.pp.sendrecv.forward", cocclRuntimeMode::Training,
        cocclPolicyScope::PipelineParallel,
        cocclDirectionalPolicy(cocclOperation::SendRecv, true),
        &config.trainingPolicies.pipelineSendRecvForward},
-      {"training.pp.sendrecv.backward", cocclRuntimeMode::Training,
+      {cocclConfigPolicyId::TrainingPpSendRecvBackward,
+       "training.pp.sendrecv.backward", cocclRuntimeMode::Training,
        cocclPolicyScope::PipelineParallel,
        cocclDirectionalPolicy(cocclOperation::SendRecv, false),
        &config.trainingPolicies.pipelineSendRecvBackward},

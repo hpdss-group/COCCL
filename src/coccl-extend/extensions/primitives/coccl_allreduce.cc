@@ -1,5 +1,7 @@
 #include "core/runtime/coccl_primitive_dispatch.h"
 
+#include <stdlib.h>
+
 #include "checks.h"
 #include "extensions/primitives/coccl_hierarchical_reduction.h"
 #include "core/pipeline/coccl_pipeline.h"
@@ -61,20 +63,41 @@ ncclResult_t runTripleShot(const cocclPreparedCall* prepared) {
   const size_t chunkCount = info.count / (size_t)comm->nRanks;
   void* const finalCompressor =
       prepared->compressors.get(cocclCompressionScope::Default);
-  cocclPipelineStage stages[7];
+  cocclPipelineStage stages[kCocclPipelineExplicitStages];
   int stageCount = cocclBuildHierarchicalReduction(
       prepared, hierarchy.intraComm, hierarchy.interComm, finalCompressor,
       stages);
-  stages[stageCount++] = cocclPipelineAllGather(comm);
+  // Gather phase. The hierarchical stack ships the already-reduced local chunk
+  // 1:1 across the node boundary and then distributes the (own, remote) pair
+  // inside each node -- the same stack that made the standalone AllGather
+  // 1.44x native. The flat variant gathers over all nRanks peers at once, which
+  // was 83% of this primitive's cross-node traffic. Set COCCL_AR_FLAT_AG=1 to
+  // restore it for A/B.
+  const char* flatAg = getenv("COCCL_AR_FLAT_AG");  // NOLINT
+  const bool flatGather = finalCompressor == nullptr ||
+      (flatAg != nullptr && flatAg[0] != '\0' && flatAg[0] != '0');
+  if (flatGather) {
+    stages[stageCount++] = cocclPipelineAllGather(comm);
+  } else {
+    stages[stageCount++] = cocclPipelineAllGather(hierarchy.interComm);
+    stages[stageCount++] = cocclPipelineAllGather(hierarchy.intraComm);
+  }
   if (finalCompressor != nullptr) {
     stages[stageCount++] = cocclPipelineDecompress();
   }
-  const cocclPipelineSpec spec = {
+  cocclPipelineSpec spec = {
       "allreduce-tripleshot", info.sendbuff, info.recvbuff, chunkCount,
       (size_t)comm->nRanks, info.datatype, comm, info.stream, stages,
       stageCount,
       cocclPipelineInPlaceSameBuffer,
       cocclPipelineInputHierarchicalSwizzle};
+  if (!flatGather) {
+    spec.outputLayout = cocclPipelineOutputHierarchicalAllGather;
+  }
+  // Topology-derived layout: the arithmetic fallback assumes a node-major rank
+  // mapping and silently misroutes a round-robin one.
+  spec.inputChunkPosition = hierarchy.inputChunkPosition;
+  spec.outputChunkOwner = hierarchy.outputChunkOwner;
   return cocclRunPipeline(&spec);
 }
 

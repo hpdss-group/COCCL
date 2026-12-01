@@ -9,8 +9,8 @@
 #include "memory_access_utils.h"
 #include "quantization.h"
 #include "reduction_utils.h"
-#include <cuda_runtime.h>
-#include <curand_kernel.h>
+#include <hip/hip_runtime.h>
+#include "cuda_rt_compat.h"
 #include <stdint.h>
 
 #pragma once
@@ -26,6 +26,42 @@ constexpr int max_threads = 1024;
 #ifdef BF16_AVAILABLE
 constexpr int bf_per_load = granularity / sizeof(__nv_bfloat16);
 constexpr int bf2_per_load = granularity / sizeof(__nv_bfloat162);
+#endif
+
+// Stochastic-rounding RNG engine selection.
+//   0 : original upstream per-element curand_init(clock() + idx) draws
+//       (bit-for-bit the pre-optimization behaviour; use for bit-compat builds)
+//   1 : stateless per-element splitmix32 draw
+//   2 : DEFAULT on DCU - one multiply-add hash per packed *pair*, split into
+//       two 16-bit uniforms (4-bit rounding needs ~16 bits of probability
+//       resolution). Every level keeps one independent uniform per element and
+//       the same unbiased stochastic-rounding rule; only the specific draws
+//       differ.
+#ifndef SDP4BIT_FAST_RNG
+#define SDP4BIT_FAST_RNG 2
+#endif
+#if SDP4BIT_FAST_RNG
+DS_D_INLINE float rng_uniform(uint32_t& key)
+{
+    uint32_t k = key;
+    key += 0x9E3779B9u;
+    k ^= k >> 16; k *= 0x21f0aaadu;
+    k ^= k >> 15; k *= 0x735a2d97u;
+    k ^= k >> 15;
+    return (k >> 8) * 0x1.0p-24f;
+}
+
+#if SDP4BIT_FAST_RNG >= 2
+// One multiply-add step serves two elements; the two 16-bit halves of the
+// mixed state are treated as independent uniforms.
+DS_D_INLINE void rng_uniform_pair(uint32_t& key, float& u1, float& u2)
+{
+    key = key * 747796405u + 2891336453u;
+    uint32_t h = key ^ (key >> 16);
+    u1 = (h & 0xffffu) * 0x1.0p-16f;
+    u2 = (h >> 16) * 0x1.0p-16f;
+}
+#endif
 #endif
 
 template <typename T, int values>
@@ -152,6 +188,23 @@ public:
     template <typename T>
     DS_D_INLINE int8_t stochastic_quantize(T val)
     {
+        curandState state;
+        int idx = threadIdx.x + blockDim.x * blockIdx.x;
+        curand_init(clock() + idx, 0, 0, &state);
+        return stochastic_round(val, curand_uniform(&state));
+    }
+
+#if SDP4BIT_FAST_RNG
+    template <typename T>
+    DS_D_INLINE int8_t stochastic_quantize(T val, uint32_t& rng_key)
+    {
+        return stochastic_round(val, rng_uniform(rng_key));
+    }
+#endif
+
+    template <typename T>
+    DS_D_INLINE int8_t stochastic_round(T val, float randomValue)
+    {
         constexpr int32_t q_min = -(1 << (numBits - 1));
         constexpr int32_t q_max = (1 << (numBits - 1)) - 1;
 
@@ -159,10 +212,6 @@ public:
         float lower = floorf(val_f);
         float upper = ceilf(val_f);
         float prob = val_f - lower;
-        curandState state;
-        int idx = threadIdx.x + blockDim.x * blockIdx.x;
-        curand_init(clock() + idx, 0, 0, &state);
-        float randomValue = curand_uniform(&state);
         int32_t data_i32;
         if (randomValue < prob) {
             data_i32 = static_cast<int32_t>(upper);
@@ -223,6 +272,23 @@ public:
     template <typename T>
     DS_D_INLINE int8_t stochastic_quantize(T val)
     {
+        curandState state;
+        int idx = threadIdx.x + blockDim.x * blockIdx.x;
+        curand_init(clock() + idx, 0, 0, &state);
+        return stochastic_round(val, curand_uniform(&state));
+    }
+
+#if SDP4BIT_FAST_RNG
+    template <typename T>
+    DS_D_INLINE int8_t stochastic_quantize(T val, uint32_t& rng_key)
+    {
+        return stochastic_round(val, rng_uniform(rng_key));
+    }
+#endif
+
+    template <typename T>
+    DS_D_INLINE int8_t stochastic_round(T val, float randomValue)
+    {
         constexpr int32_t q_min = -(1 << (numBits - 1));
         constexpr int32_t q_max = (1 << (numBits - 1)) - 1;
 
@@ -230,10 +296,6 @@ public:
         float lower = floorf(val_f);
         float upper = ceilf(val_f);
         float prob = val_f - lower;
-        curandState state;
-        int idx = threadIdx.x + blockDim.x * blockIdx.x;
-        curand_init(clock() + idx, 0, 0, &state);
-        float randomValue = curand_uniform(&state);
         int32_t data_i32;
         if (randomValue < prob) {
             data_i32 = static_cast<int32_t>(upper);
@@ -601,7 +663,7 @@ Function Arguments :
     Params       -  Parameters for quantization.                        Params<qType, numBits>
 */
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, numBits> q_params);
+DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, numBits> q_params, uint32_t& rng);
 
 /*
 Device function that quantizes 16 bytes of __half type input data.
@@ -614,7 +676,7 @@ Function Arguments :
     Params       -  Parameters for quantization.                        Params<qType, numBits>
 */
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, numBits> q_params);
+DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, numBits> q_params, uint32_t& rng);
 
 /*
 Device function that quantizes 16 bytes of __half2 type input data.
@@ -627,7 +689,7 @@ Function Arguments :
     Params       -  Parameters for quantization.                        Params<qType, numBits>
 */
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __half2* data, Params<qType, numBits> q_params);
+DS_D_INLINE void _chunk(int8_t* local_output, const __half2* data, Params<qType, numBits> q_params, uint32_t& rng);
 
 /*
 Helper function to do serial reduction on register-file arrays.
@@ -700,7 +762,7 @@ __device__ void local_array(__half2* local_buffer,
                             const int& groups);
 
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, numBits> q_params)
+DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, numBits> q_params, uint32_t& rng)
 {
     constexpr int32_t elems = 16 / sizeof(__half);
     constexpr int32_t num_elems_packed = 8 / numBits;
@@ -709,10 +771,24 @@ DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, 
     for (int i = 0, oi = 0; i < elems; i += num_elems_packed, oi++) {
         if (num_elems_packed == 1) {
             // TODO(cmikeh2): refactor to use conversion utils
+#if SDP4BIT_FAST_RNG
+            local_output[i] = q_params.stochastic_quantize(data[i], rng);
+#else
             local_output[i] = q_params.stochastic_quantize(data[i]);
+#endif
         } else if (num_elems_packed == 2) {
+#if SDP4BIT_FAST_RNG >= 2
+            float rng_u1, rng_u2;
+            rng_uniform_pair(rng, rng_u1, rng_u2);
+            int8_t data_i8_1 = q_params.stochastic_round(data[i], rng_u1);
+            int8_t data_i8_2 = q_params.stochastic_round(data[i + 1], rng_u2);
+#elif SDP4BIT_FAST_RNG
+            int8_t data_i8_1 = q_params.stochastic_quantize(data[i], rng);
+            int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1], rng);
+#else
             int8_t data_i8_1 = q_params.stochastic_quantize(data[i]);
             int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1]);
+#endif
             auto data_i8 = PackedInt4{data_i8_2, data_i8_1};
             local_output[oi] = *((int8_t*)(&data_i8));
         }
@@ -721,7 +797,7 @@ DS_D_INLINE void _chunk(int8_t* local_output, const __half* data, Params<qType, 
 
 #ifdef BF16_AVAILABLE
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat16* data, Params<qType, numBits> q_params)
+DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat16* data, Params<qType, numBits> q_params, uint32_t& rng)
 {
     constexpr int32_t elems = 16 / sizeof(__nv_bfloat16);
     constexpr int32_t num_elems_packed = 8 / numBits;
@@ -730,10 +806,24 @@ DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat16* data, Params<
     for (int i = 0, oi = 0; i < elems; i += num_elems_packed, oi++) {
         if (num_elems_packed == 1) {
             // TODO(cmikeh2): refactor to use conversion utils
+#if SDP4BIT_FAST_RNG
+            local_output[i] = q_params.stochastic_quantize(data[i], rng);
+#else
             local_output[i] = q_params.stochastic_quantize(data[i]);
+#endif
         } else if (num_elems_packed == 2) {
+#if SDP4BIT_FAST_RNG >= 2
+            float rng_u1, rng_u2;
+            rng_uniform_pair(rng, rng_u1, rng_u2);
+            int8_t data_i8_1 = q_params.stochastic_round(data[i], rng_u1);
+            int8_t data_i8_2 = q_params.stochastic_round(data[i + 1], rng_u2);
+#elif SDP4BIT_FAST_RNG
+            int8_t data_i8_1 = q_params.stochastic_quantize(data[i], rng);
+            int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1], rng);
+#else
             int8_t data_i8_1 = q_params.stochastic_quantize(data[i]);
             int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1]);
+#endif
             auto data_i8 = PackedInt4{data_i8_2, data_i8_1};
             local_output[oi] = *((int8_t*)(&data_i8));
         }
@@ -742,7 +832,7 @@ DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat16* data, Params<
 #endif
 
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, numBits> q_params)
+DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, numBits> q_params, uint32_t& rng)
 {
     constexpr int32_t elems = 16 / sizeof(float);
     constexpr int32_t num_elems_packed = 8 / numBits;
@@ -751,10 +841,24 @@ DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, n
     for (int i = 0, oi = 0; i < elems; i += num_elems_packed, oi++) {
         if (num_elems_packed == 1) {
             // TODO(cmikeh2): refactor to use conversion utils
+#if SDP4BIT_FAST_RNG
+            local_output[i] = q_params.stochastic_quantize(data[i], rng);
+#else
             local_output[i] = q_params.stochastic_quantize(data[i]);
+#endif
         } else if (num_elems_packed == 2) {
+#if SDP4BIT_FAST_RNG >= 2
+            float rng_u1, rng_u2;
+            rng_uniform_pair(rng, rng_u1, rng_u2);
+            int8_t data_i8_1 = q_params.stochastic_round(data[i], rng_u1);
+            int8_t data_i8_2 = q_params.stochastic_round(data[i + 1], rng_u2);
+#elif SDP4BIT_FAST_RNG
+            int8_t data_i8_1 = q_params.stochastic_quantize(data[i], rng);
+            int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1], rng);
+#else
             int8_t data_i8_1 = q_params.stochastic_quantize(data[i]);
             int8_t data_i8_2 = q_params.stochastic_quantize(data[i + 1]);
+#endif
             auto data_i8 = PackedInt4{data_i8_2, data_i8_1};
             local_output[oi] = *((int8_t*)(&data_i8));
         }
@@ -762,18 +866,32 @@ DS_D_INLINE void _chunk(int8_t* local_output, const float* data, Params<qType, n
 }
 
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __half2* data, Params<qType, numBits> q_params)
+DS_D_INLINE void _chunk(int8_t* local_output, const __half2* data, Params<qType, numBits> q_params, uint32_t& rng)
 {
     const __half* data_cast = reinterpret_cast<const __half*>(data);
-    _chunk<numBits>(local_output, data_cast, q_params);
+    _chunk<numBits>(local_output, data_cast, q_params, rng);
 }
 
 #ifdef BF16_AVAILABLE
 template <int numBits, Type qType>
-DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat162* data, Params<qType, numBits> q_params)
+DS_D_INLINE void _chunk(int8_t* local_output, const __nv_bfloat162* data, Params<qType, numBits> q_params, uint32_t& rng)
 {
     const __nv_bfloat16* data_cast = reinterpret_cast<const __nv_bfloat16*>(data);
-    _chunk<numBits>(local_output, data_cast, q_params);
+    _chunk<numBits>(local_output, data_cast, q_params, rng);
+}
+
+/*
+Convenience overload preserving the historical 3-argument call shape for
+callers that do not carry an RNG stream across chunks (swizzled_quantize*).
+A per-thread key is derived per call; when SDP4BIT_FAST_RNG=0 the key is
+unused and behaviour is identical to the original implementation.
+*/
+template <int numBits, Type qType, typename T>
+DS_D_INLINE void _chunk(int8_t* local_output, const T* data, Params<qType, numBits> q_params)
+{
+    uint32_t rng = static_cast<uint32_t>(clock()) +
+        static_cast<uint32_t>(threadIdx.x + blockDim.x * blockIdx.x);
+    _chunk<numBits>(local_output, data, q_params, rng);
 }
 
 
@@ -833,6 +951,9 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     const int stride = tb.size() * quantize::bf_per_load / num_ele_int8;
 
     int8_t local_output[num_int8_out];
+    // Used only when SDP4BIT_FAST_RNG=1; dead code otherwise.
+    uint32_t rng_key = static_cast<uint32_t>(clock()) +
+        static_cast<uint32_t>(threadIdx.x + blockDim.x * blockIdx.x);
 
     if (tb.thread_index().x == 0 && block_num < groups) {
         // q_params.store(
@@ -846,7 +967,7 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     for (int i = 0; i < numChunks; i++) {
         if (elem_offset + i * stride * num_ele_int8 < elems_per_group && block_num < groups) {
             quantize::_chunk<numBits, qType>(
-                local_output, local_buffer + i * quantize::bf2_per_load, q_params);
+                local_output, local_buffer + i * quantize::bf2_per_load, q_params, rng_key);
             mem_access::store_global<num_int8_out>(output_data + (quant_offset + i * stride),
                                                    local_output);
         }
@@ -878,6 +999,9 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     const int stride = tb.size() * quantize::h_per_load / num_ele_int8;
 
     int8_t local_output[num_int8_out];
+    // Used only when SDP4BIT_FAST_RNG=1; dead code otherwise.
+    uint32_t rng_key = static_cast<uint32_t>(clock()) +
+        static_cast<uint32_t>(threadIdx.x + blockDim.x * blockIdx.x);
 
 
     if (tb.thread_index().x == 0 && block_num < groups) {
@@ -892,7 +1016,7 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     for (int i = 0; i < numChunks; i++) {
         if (elem_offset + i * stride * num_ele_int8 < elems_per_group && block_num < groups) {
             quantize::_chunk<numBits, qType>(
-                local_output, local_buffer + i * quantize::h2_per_load, q_params);
+                local_output, local_buffer + i * quantize::h2_per_load, q_params, rng_key);
             mem_access::store_global<num_int8_out>(output_data + (quant_offset + i * stride),
                                                    local_output);
         }
@@ -921,9 +1045,13 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     const int elem_offset = tb.thread_index().x * quantize::f_per_load;
     const int64_t base_offset = (block_offset + elem_offset) / num_ele_int8;
     const int64_t quant_offset = base_offset + params_size;
-    const int stride = tb.size() * quantize::f_per_load / num_ele_int8;
+    // Per-group stride, not whole-block: a block may hold many groups.
+    const int stride = threads_per_group * quantize::f_per_load / num_ele_int8;
 
     int8_t local_output[num_int8_out];
+    // Used only when SDP4BIT_FAST_RNG=1; dead code otherwise.
+    uint32_t rng_key = static_cast<uint32_t>(clock()) +
+        static_cast<uint32_t>(threadIdx.x + blockDim.x * blockIdx.x);
 
     if (tb.thread_index().x == 0 && block_num < groups) {
         // q_params.store(
@@ -937,7 +1065,7 @@ DS_D_INLINE void local_array(cg::thread_block& tb,
     for (int i = 0; i < numChunks; i++) {
         if (elem_offset + i * stride * num_ele_int8 < elems_per_group && block_num < groups) {
             quantize::_chunk<numBits, qType>(
-                local_output, local_buffer + i * quantize::f_per_load, q_params);
+                local_output, local_buffer + i * quantize::f_per_load, q_params, rng_key);
             mem_access::store_global<num_int8_out>(output_data + (quant_offset + i * stride),
                                                    local_output);
         }

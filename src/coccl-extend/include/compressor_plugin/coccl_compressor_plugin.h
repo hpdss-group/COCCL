@@ -63,7 +63,24 @@ inline bool checkedMultiply(size_t lhs, size_t rhs, size_t* result) {
 }
 
 inline Status fromCuda(cudaError_t result) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+  return result == hipSuccess ? ncclSuccess : ncclUnhandledCudaError;
+#else
   return result == cudaSuccess ? ncclSuccess : ncclUnhandledCudaError;
+#endif
+}
+
+// Device-to-device copy used by pass-through compressors. Kept in one helper so
+// the SDK header compiles unchanged under both the CUDA and HIP runtimes.
+inline Status copyDeviceToDevice(void* dst, const void* src, size_t bytes,
+                                 cudaStream_t stream) {
+#if defined(__HIP_PLATFORM_AMD__) || defined(USE_HIP)
+  return fromCuda(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice,
+                                 stream));
+#else
+  return fromCuda(
+      cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
+#endif
 }
 
 class Buffer {
@@ -189,10 +206,9 @@ class Output {
       return ncclInvalidArgument;
     }
     if (view_->data != input.data()) {
-      const cudaError_t result = cudaMemcpyAsync(
-          view_->data, input.data(), input.bytes(), cudaMemcpyDeviceToDevice,
-          stream);
-      if (result != cudaSuccess) return fromCuda(result);
+      const Status copy = copyDeviceToDevice(view_->data, input.data(),
+                                             input.bytes(), stream);
+      if (copy != ncclSuccess) return copy;
     }
     return commitPassthrough(input);
   }
@@ -452,6 +468,8 @@ class Context {
   int ranks() const { return call_->execution->nRanks; }
   int nodes() const { return call_->execution->nodes; }
   int devicesPerNode() const { return call_->execution->devicesPerNode; }
+  // Pipeline history slots are optional: only plugins advertising
+  // PipelineState receive them, so guard every read on the tail size.
   size_t pipelineSlices() const {
     return call_->execution->structSize >= sizeof(*call_->execution)
         ? call_->execution->pipelineSlices : 0;

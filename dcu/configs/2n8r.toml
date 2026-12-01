@@ -1,0 +1,89 @@
+# COCCL DCU reference profile: 2 nodes x 4 DCU (8 ranks, 4 per node).
+# Validated on gfx936 / DTK 26.04 with the coccl_dcu line; the measured
+# speedups and the frame-metadata fix are described in COCCL-DCU.md.
+#
+#   AllGather      twoshot + dietgpu                         >= 32 MiB/rank
+#   ReduceScatter  twoshot + intra=native + inter=dietgpu    >= 64 MiB/recvcount
+#   AllToAll       dietgpu                                   >= 128 MiB/peer
+#   AllReduce      tripleshot + p2p (pass-through, no codec) >= 16 MiB
+#
+# threshold_bytes compares totalBytes() = size x nRanks for AG/RS/A2A
+# (nRanks=8 here) and plain bytes for AR; the gate is `bytes <= threshold ->
+# native`, so each value is the last size measured as not worth compressing.
+# depth is global; all pinned algorithms here clamp to 1 anyway.
+#
+# library_path is resolved relative to this file's directory. It points at the
+# build tree produced by dcu/prepare.sh + `make new`; copy libdietgpu.so into
+# that directory (or change the path) before using the dietgpu profiles.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "twoshot"
+reduce_scatter_algorithm = "twoshot"
+all_reduce_algorithm = "tripleshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["dietgpu", "p2p"]
+library_path = "../rccl-fork/build-extend/coccl_plugins"
+
+# ---- AllGather -------------------------------------------------------------
+[normal.all_gather]
+threshold_bytes = 268435456
+[normal.all_gather.default]
+compressor = "dietgpu"
+[normal.all_gather.default.config]
+probBits = 10
+[normal.all_gather.intra]
+compressor = "dietgpu"
+[normal.all_gather.intra.config]
+probBits = 10
+[normal.all_gather.inter]
+compressor = "dietgpu"
+[normal.all_gather.inter.config]
+probBits = 10
+
+# ---- ReduceScatter ---------------------------------------------------------
+# intra leg = native ncclReduceScatter on the node child comm; inter = dietgpu.
+[normal.reduce_scatter]
+threshold_bytes = 536870912
+[normal.reduce_scatter.intra]
+enabled = false
+[normal.reduce_scatter.inter]
+compressor = "dietgpu"
+[normal.reduce_scatter.inter.config]
+probBits = 10
+
+# ---- AllToAll --------------------------------------------------------------
+[normal.all_to_all]
+threshold_bytes = 1073741824
+[normal.all_to_all.default]
+compressor = "dietgpu"
+[normal.all_to_all.default.config]
+probBits = 10
+[normal.all_to_all.intra]
+compressor = "dietgpu"
+[normal.all_to_all.intra.config]
+probBits = 10
+
+# ---- AllReduce -------------------------------------------------------------
+# dietgpu's codec costs ~5% on AR at this bandwidth; p2p is the framed
+# pass-through codec (lossless, zero compression).
+[normal.all_reduce]
+threshold_bytes = 134217728
+[normal.all_reduce.default]
+compressor = "p2p"
+[normal.all_reduce.intra]
+compressor = "p2p"
+[normal.all_reduce.inter]
+compressor = "p2p"
+
+# ---- SendRecv: native ------------------------------------------------------
+[normal.sendrecv.default]
+enabled = false

@@ -24,6 +24,8 @@ plugins:
 			BUILDDIR=$(abspath $(BUILDDIR)) \
 			NCCLDIR=$(abspath $(NCCLDIR)) \
 			COCCL_ROOT=$(abspath $(COCCL_ROOT)) \
+			COCCL_CMAKE_JOBS='$(COCCL_CMAKE_JOBS)' \
+			HIP_ARCH='$(HIP_ARCH)' \
 			NVCC_GENCODE='$(NVCC_GENCODE)'; \
 	done
 

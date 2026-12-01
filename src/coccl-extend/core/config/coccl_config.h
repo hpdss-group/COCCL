@@ -22,13 +22,13 @@ enum class cocclDataParallelStrategy {
   Fsdp,
 };
 
-enum class cocclAllGatherAlgorithmPolicy {
+enum class cocclReduceScatterAlgorithmPolicy {
   Auto,
   OneShot,
   TwoShot,
 };
 
-enum class cocclReduceScatterAlgorithmPolicy {
+enum class cocclAllGatherAlgorithmPolicy {
   Auto,
   OneShot,
   TwoShot,
@@ -99,13 +99,42 @@ struct cocclPluginCatalog {
 
 struct cocclPipelineConfig {
   int depth = 1;
+  // `pipeline.depth = "auto"` lets the pipeline autotuner pick a slice size
+  // and depth for multi-node pipelines (M4).
   bool autoDepth = false;
+  // SendRecv batching: pipeline plan/metadata/payload waves shared by the
+  // messages of one ncclGroup. Off by default; the legacy per-call path stays
+  // the default until the A/B shows a win.
+  bool batchEnabled = false;
+};
+
+enum class cocclBufferBackend {
+  Legacy,
+  Vmm,
+  Auto,
+  // VMM mappings without completion-aware reclaim: once a block is mapped it
+  // stays mapped until the communicator is destroyed. This is the 2.22.3
+  // behaviour and the fast path when the working set fits the VA cap; it is a
+  // fourth level of the backend switch, not a separate allocator.
+  Eager,
 };
 
 struct cocclBufferConfig {
+  cocclBufferBackend backend = cocclBufferBackend::Legacy;
   size_t poolLimitBytes = 0;
   size_t legacyBlockBytes = 0;
+  // Capacity alignment / minimum block size for the VMM backend.
   size_t physicalChunkBytes = 8ULL * 1024 * 1024;
+  // Batch size of a single hipMemCreate+hipMemMap in the lazy VMM mapping
+  // path. Independent of physicalChunkBytes: a 1 MiB request still only maps
+  // one batch, it does not inflate the block capacity.
+  size_t mapChunkBytes = 64ULL * 1024 * 1024;
+  // Completion-aware reclaim watermarks (VMM only). When the pool's mapped
+  // bytes exceed `retentionHighBytes`, fully free mappings are released back
+  // to the driver until `retentionTargetBytes` remains. Both zero = release
+  // everything that is free.
+  size_t retentionHighBytes = 0;
+  size_t retentionTargetBytes = 0;
 };
 
 struct cocclAutotuneConfig {
@@ -146,6 +175,23 @@ struct cocclConfig {
 constexpr int kCocclMinPipelineDepth = 1;
 constexpr int kCocclMaxPipelineDepth = 16;
 
+enum class cocclConfigPolicyId {
+  NormalAllGather,
+  NormalReduceScatter,
+  NormalAllReduce,
+  NormalAllToAll,
+  NormalSendRecv,
+  TrainingDpAllGather,
+  TrainingDpReduceScatter,
+  TrainingDpAllReduce,
+  TrainingTpAllGather,
+  TrainingTpReduceScatter,
+  TrainingTpAllReduce,
+  TrainingPpSendRecvForward,
+  TrainingPpSendRecvBackward,
+  Count,
+};
+
 enum class cocclPolicyScope {
   Normal,
   DataParallel,
@@ -153,9 +199,11 @@ enum class cocclPolicyScope {
   PipelineParallel,
 };
 
-constexpr size_t kCocclConfigPolicyCount = 13;
+constexpr size_t kCocclConfigPolicyCount =
+    static_cast<size_t>(cocclConfigPolicyId::Count);
 
 struct cocclConfigPolicyView {
+  cocclConfigPolicyId id;
   const char* path;
   cocclRuntimeMode mode;
   cocclPolicyScope scope;

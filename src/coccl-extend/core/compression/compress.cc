@@ -1,8 +1,17 @@
 #include "core/compression/compress.h"
 
 #include "comm.h"
+#include "debug.h"
 #include "core/compression/reduce_extend.h"
 #include "core/memory/coccl_buffer_management.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+namespace {
+
+}  // namespace
 
 ncclResult_t ncclCompress(
     void* compressor, const cocclCompressorView& input,
@@ -74,10 +83,14 @@ ncclResult_t ncclDecompReduceComp(
     const cocclCompressorView& input, cocclCompressorView* output,
     size_t reduceChunks, ncclDataType_t originalDatatype,
     size_t originalElements, cudaStream_t stream) {
+  // Deviation from 2.27: 2.27 fuses whenever decoder/encoder share a plugin
+  // descriptor and hands the decoder policy to the plugin via inputConfig.
+  // Our in-tree codecs (sdp4bit) still decode with `config()` only, so fusing
+  // distinct policy instances would decode with the encoder's settings. Keep
+  // the pointer-equality gate until the codec-side DRC split is ported.
   if (input.frameMetadata == nullptr &&
       input.datatype != COCCL_COMPRESSOR_RAW_PASSTHROUGH &&
-      cocclCompressorDescriptor(decoder) ==
-          cocclCompressorDescriptor(encoder) &&
+      decoder == encoder &&
       cocclCompressorSupports(
           decoder, cocclCompressorCapabilityDecompressReduceCompress)) {
     const ncclResult_t fused = cocclExecuteCompressor(

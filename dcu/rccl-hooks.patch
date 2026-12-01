@@ -1,0 +1,1637 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 82113af..0698c11 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -15,13 +15,14 @@ endif()
+ # RCCL project
+ #==================================================================================================
+ project(rccl CXX)
++add_compile_options(-w)
+ 
+ # Build options
+ #==================================================================================================
+ option(BUILD_ADDRESS_SANITIZER                 "Enable address sanitizer"                      OFF)
+ option(BUILD_BFD                               "Enable custom backtrace (if bfd.h exists)"     OFF)
+ option(BUILD_FILE_REORG_BACKWARD_COMPATIBILITY "File/folder reorg with backward compatibility" ON)
+-option(BUILD_LOCAL_GPU_TARGET_ONLY             "Build only for GPUs detected on this machine"  OFF)
++option(BUILD_LOCAL_GPU_TARGET_ONLY             "Build only for GPUs detected on this machine"  ON)
+ option(BUILD_SHARED_LIBS                       "Build as shared library"                       ON)
+ option(BUILD_TESTS                             "Build unit test programs"                      OFF)
+ option(COLLTRACE                               "Collective Trace Option"                       ON)
+@@ -33,15 +34,12 @@ option(ROCTX                                   "Enable ROCTX"
+ option(PROFILE                                 "Enable profiling"                              OFF)
+ option(TIMETRACE                               "Enable time-trace during compilation"          OFF)
+ option(TRACE                                   "Enable additional tracing"                     OFF)
+-option(SUPPORT_XHCL_TOPO                       "Support Detect Hyswitch"                       ON)
+-option(SUPPORT_PCIE_CHANNEL                    "Support PCIE CHANNEL"                          ON)
++option(SUPPORT_XHCL_TOPO                       "Support Detect Hyswitch"                       OFF)
++option(SUPPORT_PCIE_CHANNEL                    "Support PCIE CHANNEL"                          OFF)
+ 
+ # Default GPU architectures to build
+ #==================================================================================================
+ set(DEFAULT_GPUS
+-      gfx906
+-      gfx926
+-      gfx928
+       gfx936)
+ 
+ # Load CMake modules
+@@ -92,6 +90,13 @@ else()
+ endif()
+ 
+ set(COMPILING_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU targets to compile for.")
++if(NOT COMPILING_TARGETS STREQUAL SUPPORTED_GPUS)
++  # Reused build trees can still carry the DTK hip-config default list (five
++  # DCUs) even though GPU_TARGETS is a single arch.  Keep the cached value in
++  # sync; it only feeds static-link flags and feature gating, never the
++  # per-file --offload-arch.
++  set(COMPILING_TARGETS "${SUPPORTED_GPUS}" CACHE STRING "GPU targets to compile for." FORCE)
++endif()
+ message(STATUS "Compiling for ${COMPILING_TARGETS}")
+ 
+ ## NOTE: Reload rocm-cmake in order to update COMPILING_TARGETS
+@@ -301,7 +306,7 @@ if (HAVE_KERNARG_PRELOAD)
+   message(STATUS "Kernarg preloading to SGPR enabled")
+ endif()
+ 
+-check_cxx_compiler_flag("-parallel-jobs=12" HAVE_PARALLEL_JOBS)
++check_cxx_compiler_flag("-parallel-jobs=128" HAVE_PARALLEL_JOBS)
+ if (HAVE_PARALLEL_JOBS)
+   message(STATUS "Parallel jobs enabled")
+ endif()
+@@ -592,6 +597,104 @@ set(SRC_FILES
+   src/transport/shm.cc
+ )
+ 
++# ============================================================================
++# COCCL implementation selection
++#   extend - COCCL v8 compressor runtime (src/coccl-extend). The hooks in the
++#            collective entry points are compiled in and the v8 compressor
++#            plugins (raw, sdp4bit) are built as separate shared libraries.
++#   legacy - the earlier Haiguang/DCU port (src/misc/coccl, src/include/coccl
++#            and the old-ABI sdp4bit_dcu plugin). No v8 hooks; compression is
++#            reached through the explicit coccl*TwoShot/OneShot/... API.
++#   off    - plain RCCL: neither COCCL layer is compiled or linked.
++# All modes share this one CMake build; only the source lists, the plugin
++# targets and the COCCL_IMPL_* compile definition differ.
++# ============================================================================
++set(COCCL_IMPL "extend" CACHE STRING "COCCL implementation to build: extend | legacy | off")
++set_property(CACHE COCCL_IMPL PROPERTY STRINGS extend legacy off)
++if(NOT COCCL_IMPL MATCHES "^(extend|legacy|off)$")
++  message(FATAL_ERROR "COCCL_IMPL must be 'extend', 'legacy' or 'off' (got '${COCCL_IMPL}')")
++endif()
++message(STATUS "COCCL implementation: ${COCCL_IMPL}")
++
++if(COCCL_IMPL STREQUAL "extend")
++  # COCCL v8 increment: platform-neutral host code, primitives and the
++  # pack/unpack + reduce helper device kernels. Compressor plugins are built as
++  # separate shared libraries and are deliberately excluded here.
++  file(GLOB_RECURSE COCCL_EXTEND_SOURCES
++    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/core/*.cc
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/core/*.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/core/*.cu
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/extensions/primitives/*.cc
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/extensions/primitives/*.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/include/*.h)
++  list(REMOVE_DUPLICATES COCCL_EXTEND_SOURCES)
++  list(APPEND SRC_FILES ${COCCL_EXTEND_SOURCES})
++elseif(COCCL_IMPL STREQUAL "legacy")
++  # Haiguang/DCU COCCL port: compression host layer plus the reduction and
++  # shuffle kernels it launches. The old sdp4bit_dcu frontend is added with
++  # the other compressor sources below.
++  file(GLOB_RECURSE COCCL_LEGACY_SOURCES
++    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/misc/coccl/*.cc
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/misc/coccl/*.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/include/coccl/*.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/device/compress/reduce_extend_kernel.cu
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/device/compress/reduce_extend_kernel.h)
++  list(REMOVE_DUPLICATES COCCL_LEGACY_SOURCES)
++  list(APPEND SRC_FILES ${COCCL_LEGACY_SOURCES})
++endif()
++
++set(COMPRESS_ROOT_DIR src/device/compress)
++# set(MINMAXUINT8_SUBDIR ${COMPRESS_ROOT_DIR}/minmaxuint8)
++# file(GLOB MINMAXUINT8_SOURCES
++#  RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.cu
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.cc
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.cpp
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.cuh
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.h
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/*.hpp
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/includes/*.h
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${MINMAXUINT8_SUBDIR}/includes/*.hpp)
++# list(REMOVE_DUPLICATES MINMAXUINT8_SOURCES)
++
++#set(SDP4BIT_SUBDIR ${COMPRESS_ROOT_DIR}/sdp4bit)
++#file(GLOB_RECURSE SDP4BIT_SOURCES
++#  RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.cu
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.cc
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.cpp
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.cuh
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.h
++#  ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_SUBDIR}/*.hpp)
++#list(REMOVE_DUPLICATES SDP4BIT_SOURCES)
++
++set(SDP4BIT_DCU_SUBDIR ${COMPRESS_ROOT_DIR}/sdp4bit_dcu)
++if(COCCL_IMPL STREQUAL "legacy")
++  file(GLOB_RECURSE SDP4BIT_DCU_SOURCES
++    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.cu
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.cc
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.cpp
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.cuh
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.h
++    ${CMAKE_CURRENT_SOURCE_DIR}/${SDP4BIT_DCU_SUBDIR}/*.hpp)
++  list(REMOVE_DUPLICATES SDP4BIT_DCU_SOURCES)
++
++  # Same dead TU as the v8 plugin: Dao-AILab's generic transform. The *_ht
++  # kernels carry their own fixed 32x32 transform, and nm shows no undefined
++  # reference to this file's exports in libsdp4bit_dcu.so, while instantiating
++  # every (N, dtype) combination for five GPU targets takes tens of minutes.
++  list(FILTER SDP4BIT_DCU_SOURCES EXCLUDE
++    REGEX "/hadamard/fast_hadamard_transform_cuda\\.cu$")
++
++  set(COMPRESS_PLUGIN_SOURCES ${SDP4BIT_SOURCES} ${SDP4BIT_DCU_SOURCES})
++  list(APPEND SRC_FILES ${COMPRESS_PLUGIN_SOURCES})
++else()
++  set(SDP4BIT_DCU_SOURCES "")
++endif()
++
+ if (ENABLE_MSCCL_KERNEL)
+   set(MSCCL_KERNEL_SOURCES
+     src/device/msccl_kernel_impl.h
+@@ -642,6 +745,47 @@ foreach(SRC_FILE ${SRC_FILES})
+   )
+ endforeach()
+ 
++# The COCCL increment uses C++17 (toml++ and if constexpr). Apply it only to
++# those translation units so the rest of RCCL keeps building as C++14 and we
++# don't trigger a full-library rebuild.
++foreach(HIP_FILE ${HIP_SOURCES})
++  if(HIP_FILE MATCHES "/coccl-extend/")
++    set_source_files_properties(${HIP_FILE} PROPERTIES COMPILE_OPTIONS "-std=c++17")
++  endif()
++endforeach()
++
++#set(SDP4BIT_HIP_SOURCES "")
++#foreach(SRC_FILE ${SDP4BIT_SOURCES})
++#  if(NOT SRC_FILE MATCHES "\\.(cu|cc|cpp)$")
++#    continue()
++#  endif()
++#  set(HIP_FILE "${HIPIFY_DIR}/${SRC_FILE}")
++#  if("${SRC_FILE}" MATCHES "\\.cu$")
++#    string(REPLACE ".cu" ".cu.cpp" HIP_FILE ${HIP_FILE})
++#  endif()
++#  list(APPEND SDP4BIT_HIP_SOURCES ${HIP_FILE})
++#endforeach()
++
++
++set(SDP4BIT_DCU_HIP_SOURCES "")
++foreach(SRC_FILE ${SDP4BIT_DCU_SOURCES})
++  if(NOT SRC_FILE MATCHES "\\.(cu|cc|cpp)$")
++    continue()
++  endif()
++  set(HIP_FILE "${HIPIFY_DIR}/${SRC_FILE}")
++  if("${SRC_FILE}" MATCHES "\\.cu$")
++    string(REPLACE ".cu" ".cu.cpp" HIP_FILE ${HIP_FILE})
++  endif()
++  list(APPEND SDP4BIT_DCU_HIP_SOURCES ${HIP_FILE})
++endforeach()
++
++
++#list(REMOVE_ITEM HIP_SOURCES ${SDP4BIT_HIP_SOURCES})
++if(SDP4BIT_DCU_HIP_SOURCES)
++  # The old-ABI plugin is shipped as its own shared library, never linked in.
++  list(REMOVE_ITEM HIP_SOURCES ${SDP4BIT_DCU_HIP_SOURCES})
++endif()
++
+ # Generate device/host tables and all the collective functions that are going to be in librccl.so
+ #==================================================================================================
+ find_package(Python3 COMPONENTS Interpreter REQUIRED)
+@@ -652,6 +796,13 @@ endif()
+ set(GEN_DIR "${HIPIFY_DIR}/gensrc")
+ 
+ # Execute the python script to generate required files
++#
++# execute_process() has no dependency tracking of its own: register the
++# generator as a configure dependency so that editing it re-runs CMake (and
++# therefore the generator) even though the top-level Makefile skips the
++# explicit configure step when the cache flags are unchanged.
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++             ${CMAKE_SOURCE_DIR}/src/device/generate.py)
+ execute_process(
+     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/src/device/generate.py ${GEN_DIR} ${IFC_ENABLED} ${COLLTRACE} ${ENABLE_MSCCL_KERNEL} ${BUILD_LOCAL_GPU_TARGET_ONLY} ${ONLY_FUNCS}
+     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+@@ -673,7 +824,12 @@ endforeach()
+ 
+ # Create an initial git_version.cpp file (that will be updated with latest git version)
+ #==================================================================================================
+-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp "")
++# Only create it when missing: an unconditional file(WRITE) on every
++# (re)configure bumps the timestamp and forces a full device relink even when
++# the git version string has not changed.
++if (NOT EXISTS ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp)
++  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp "")
++endif()
+ list(APPEND HIP_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/git_version.cpp)
+ 
+ # Create a custom target that updates git_version.cpp and executes whenever rccl is built
+@@ -697,6 +853,16 @@ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src)                    #
+ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/include)
+ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device)
+ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/network/unpack)
++target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/compress)
++#target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/compress/sdp4bit)
++#target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/compress/sdp4bit/includes)
++target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/compress/sdp4bit_dcu)
++target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/device/compress/sdp4bit_dcu/includes)
++target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/coccl-extend)
++target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/src/coccl-extend/include)
++target_include_directories(rccl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend)
++target_include_directories(rccl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/include)
++target_include_directories(rccl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/core/config)
+ target_include_directories(rccl PRIVATE ${HIPIFY_DIR}/gensrc)
+ target_include_directories(rccl PRIVATE ${HSA_INCLUDE_PATH})
+ target_include_directories(rccl PRIVATE ${ROCM_SMI_INCLUDE_DIR})
+@@ -704,6 +870,14 @@ if(DEMANGLE_DIR)
+   target_include_directories(rccl PRIVATE ${DEMANGLE_DIR})
+ endif()
+ 
++## COCCL implementation guards. The hooks in collectives.cc / group.cc /
++## init.cc are compiled only for the matching implementation.
++if(COCCL_IMPL STREQUAL "extend")
++  target_compile_definitions(rccl PRIVATE COCCL_IMPL_EXTEND=1)
++elseif(COCCL_IMPL STREQUAL "legacy")
++  target_compile_definitions(rccl PRIVATE COCCL_IMPL_LEGACY=1)
++endif()
++
+ ## Set RCCL compile definitions
+ if(COLLTRACE)
+   target_compile_definitions(rccl PRIVATE ENABLE_COLLTRACE)
+@@ -726,6 +900,7 @@ endif()
+ if(PROFILE)
+   target_compile_definitions(rccl PRIVATE ENABLE_PROFILING)
+ endif()
++target_compile_definitions(rccl PRIVATE HIP_ENABLE_WARP_SYNC_BUILTINS)
+ if(ROCTX_ENABLE)
+   target_compile_definitions(rccl PRIVATE ROCTX_ENABLE)
+ else()
+@@ -781,7 +956,7 @@ endif()
+ 
+ ## Set RCCL compile options
+ if (HAVE_PARALLEL_JOBS)
+-  target_compile_options(rccl PRIVATE -parallel-jobs=12)
++  target_compile_options(rccl PRIVATE -parallel-jobs=128)
+ endif()
+ target_compile_options(rccl PRIVATE -Wno-return-type)
+ target_compile_options(rccl PRIVATE -Werror=uninitialized -Werror=sometimes-uninitialized)
+@@ -848,6 +1023,170 @@ if(ENABLE_MSCCLPP)
+   target_link_libraries(rccl PRIVATE mscclpp_nccl)
+ endif()
+ 
++set(COMPRESS_OUTPUT_DIR "${CMAKE_BINARY_DIR}/compress/libcompress")
++set(COMPRESS_COMMON_INCLUDES
++  ${PROJECT_BINARY_DIR}/include
++  ${CMAKE_CURRENT_SOURCE_DIR}/src
++  ${CMAKE_CURRENT_SOURCE_DIR}/src/include
++  ${CMAKE_CURRENT_SOURCE_DIR}/src/device
++  ${CMAKE_CURRENT_SOURCE_DIR}/src/device/compress
++  ${CMAKE_CURRENT_SOURCE_DIR}/src/device/compress/sdp4bit_dcu
++  ${CMAKE_CURRENT_SOURCE_DIR}/src/device/compress/sdp4bit_dcu/includes
++  ${HIPIFY_DIR}/src
++  ${HIPIFY_DIR}/src/include
++  ${HIPIFY_DIR}/src/device
++  ${HIPIFY_DIR}/src/device/compress
++  ${HIPIFY_DIR}/src/device/compress/sdp4bit_dcu
++  ${HIPIFY_DIR}/src/device/compress/sdp4bit_dcu/includes
++  ${HIPIFY_DIR}/gensrc)
++
++#add_library(compress_sdp4bit SHARED ${SDP4BIT_HIP_SOURCES})
++#set_target_properties(compress_sdp4bit PROPERTIES
++#  OUTPUT_NAME sdp4bit
++#  LIBRARY_OUTPUT_DIRECTORY ${COMPRESS_OUTPUT_DIR})
++#target_include_directories(compress_sdp4bit PRIVATE ${COMPRESS_COMMON_INCLUDES})
++#target_compile_definitions(compress_sdp4bit PRIVATE BF16_AVAILABLE HIP_ENABLE_WARP_SYNC_BUILTINS)
++#target_compile_options(compress_sdp4bit PRIVATE
++#  -U__CUDA_NO_HALF_OPERATORS__
++#  -U__CUDA_NO_HALF_CONVERSIONS__
++#  -U__CUDA_NO_HALF2_OPERATORS__
++#  -U__CUDA_NO_BFLOAT16_OPERATORS__
++#  -U__CUDA_NO_BFLOAT16_CONVERSIONS__
++#  -U__CUDA_NO_BFLOAT162_OPERATORS__
++#  -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
++#target_link_libraries(compress_sdp4bit PRIVATE hip::device)
++
++
++if(COCCL_IMPL STREQUAL "legacy")
++  add_library(compress_sdp4bit_dcu SHARED ${SDP4BIT_DCU_HIP_SOURCES})
++  set_target_properties(compress_sdp4bit_dcu PROPERTIES
++    OUTPUT_NAME sdp4bit_dcu
++    LIBRARY_OUTPUT_DIRECTORY ${COMPRESS_OUTPUT_DIR})
++  target_include_directories(compress_sdp4bit_dcu PRIVATE ${COMPRESS_COMMON_INCLUDES})
++  target_compile_definitions(compress_sdp4bit_dcu PRIVATE BF16_AVAILABLE HIP_ENABLE_WARP_SYNC_BUILTINS)
++  target_compile_options(compress_sdp4bit_dcu PRIVATE
++    -U__CUDA_NO_HALF_OPERATORS__
++    -U__CUDA_NO_HALF_CONVERSIONS__
++    -U__CUDA_NO_HALF2_OPERATORS__
++    -U__CUDA_NO_BFLOAT16_OPERATORS__
++    -U__CUDA_NO_BFLOAT16_CONVERSIONS__
++    -U__CUDA_NO_BFLOAT162_OPERATORS__
++    -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
++  target_link_libraries(compress_sdp4bit_dcu PRIVATE hip::device)
++
++  add_custom_target(compress_plugins ALL
++    DEPENDS compress_sdp4bit_dcu)
++
++  # Mirror device/Makefile behaviour: the core rccl build should pull in
++  # everything produced inside src/device/compress.
++  add_dependencies(rccl compress_plugins)
++endif()
++
++# ---------------------------------------------------------------------------
++# COCCL v8 compressor plugins (COCCL_IMPL=extend)
++#
++# The v8 sources under src/coccl-extend/extensions/compressor_plugin are kept
++# HIP-clean in tree (they include the shims in sdp4bit/includes), so they are
++# compiled directly by hipcc without the hipify step used for RCCL itself.
++# Each plugin is a standalone shared library exporting
++# cocclGetCompressorPlugin(); the runtime loads it by name from
++# NCCL_COMPRESSORS_LIB_PATH.
++#
++#   <build>/coccl_plugins/libraw.so       pass-through, bit-exact
++#   <build>/coccl_plugins/libsdp4bit.so   4-bit SDP quantisation
++# ---------------------------------------------------------------------------
++if(COCCL_IMPL STREQUAL "extend")
++  set(COCCL_V8_PLUGIN_ROOT
++      ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/extensions/compressor_plugin)
++  set(COCCL_PLUGINS_OUTPUT_DIR "${CMAKE_BINARY_DIR}/coccl_plugins")
++  if(NOT DEFINED COCCL_PLUGIN_ARCH OR COCCL_PLUGIN_ARCH STREQUAL "")
++    if(GPU_TARGETS)
++      list(GET GPU_TARGETS 0 COCCL_PLUGIN_ARCH)
++    else()
++      set(COCCL_PLUGIN_ARCH "gfx936")
++    endif()
++  endif()
++  set(COCCL_PLUGIN_ARCH "${COCCL_PLUGIN_ARCH}" CACHE STRING
++      "GPU architecture to compile the COCCL v8 compressor plugins for")
++  message(STATUS "COCCL compressor plugin architecture: ${COCCL_PLUGIN_ARCH}")
++
++  set(COCCL_V8_PLUGIN_INCLUDES
++    ${PROJECT_BINARY_DIR}/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/src
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/include
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/device
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/coccl-extend/include)
++
++  # raw pass-through compressor: host-only, no device code.
++  add_library(coccl_plugin_raw SHARED
++    ${COCCL_V8_PLUGIN_ROOT}/raw/raw.cc)
++  set_target_properties(coccl_plugin_raw PROPERTIES
++    OUTPUT_NAME raw
++    LIBRARY_OUTPUT_DIRECTORY "${COCCL_PLUGINS_OUTPUT_DIR}"
++    CXX_STANDARD 17
++    CXX_STANDARD_REQUIRED ON)
++  target_include_directories(coccl_plugin_raw PRIVATE ${COCCL_V8_PLUGIN_INCLUDES})
++  # The plugin headers branch on __HIP_PLATFORM_AMD__ before including any HIP
++  # header, so it has to come from the command line (hipcc alone does not
++  # predefine it at that point).
++  target_compile_definitions(coccl_plugin_raw PRIVATE __HIP_PLATFORM_AMD__=1)
++  target_compile_options(coccl_plugin_raw PRIVATE -w)
++
++  # p2p pass-through compressor: identical payload to raw, but advertises the
++  # Framed capability so AllGather/AllToAll take the per-peer frame exchange
++  # path. It contains one small metadata kernel, hence the HIP language flag.
++  add_library(coccl_plugin_p2p SHARED
++    ${COCCL_V8_PLUGIN_ROOT}/p2p/p2p.cc)
++  set_target_properties(coccl_plugin_p2p PROPERTIES
++    OUTPUT_NAME p2p
++    LIBRARY_OUTPUT_DIRECTORY "${COCCL_PLUGINS_OUTPUT_DIR}"
++    CXX_STANDARD 17
++    CXX_STANDARD_REQUIRED ON)
++  target_include_directories(coccl_plugin_p2p PRIVATE ${COCCL_V8_PLUGIN_INCLUDES})
++  target_compile_definitions(coccl_plugin_p2p PRIVATE __HIP_PLATFORM_AMD__=1)
++  target_compile_options(coccl_plugin_p2p PRIVATE
++    -w -x hip --offload-arch=${COCCL_PLUGIN_ARCH})
++  target_link_options(coccl_plugin_p2p PRIVATE
++    --offload-arch=${COCCL_PLUGIN_ARCH})
++
++  # sdp4bit compressor. hadamard/fast_hadamard_transform_cuda.cu is dead code
++  # for this plugin (the *_ht kernels carry their own fixed 32x32 transform)
++  # and instantiates every (N, dtype) pair, so it is deliberately excluded.
++  file(GLOB COCCL_V8_SDP4BIT_SOURCES
++    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/*.cu
++    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/quantization/*.cu)
++  set_source_files_properties(${COCCL_V8_SDP4BIT_SOURCES} PROPERTIES
++    LANGUAGE CXX
++    COMPILE_OPTIONS "-x;hip;--offload-arch=${COCCL_PLUGIN_ARCH};-mllvm;-disable-speculative-loop-unswitch=true")
++
++  add_library(coccl_plugin_sdp4bit SHARED ${COCCL_V8_SDP4BIT_SOURCES})
++  set_target_properties(coccl_plugin_sdp4bit PROPERTIES
++    OUTPUT_NAME sdp4bit
++    LIBRARY_OUTPUT_DIRECTORY "${COCCL_PLUGINS_OUTPUT_DIR}"
++    CXX_STANDARD 17
++    CXX_STANDARD_REQUIRED ON)
++  target_include_directories(coccl_plugin_sdp4bit PRIVATE
++    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit/includes
++    ${COCCL_V8_PLUGIN_ROOT}/sdp4bit
++    ${COCCL_V8_PLUGIN_INCLUDES})
++  target_compile_definitions(coccl_plugin_sdp4bit PRIVATE
++    BF16_AVAILABLE HIP_ENABLE_WARP_SYNC_BUILTINS __HIP_PLATFORM_AMD__=1)
++  target_compile_options(coccl_plugin_sdp4bit PRIVATE
++    -w
++    -U__CUDA_NO_HALF_OPERATORS__
++    -U__CUDA_NO_HALF_CONVERSIONS__
++    -U__CUDA_NO_HALF2_OPERATORS__
++    -U__CUDA_NO_BFLOAT16_OPERATORS__
++    -U__CUDA_NO_BFLOAT16_CONVERSIONS__
++    -U__CUDA_NO_BFLOAT162_OPERATORS__
++    -U__CUDA_NO_BFLOAT162_CONVERSIONS__)
++  target_link_options(coccl_plugin_sdp4bit PRIVATE
++    --offload-arch=${COCCL_PLUGIN_ARCH})
++
++  add_custom_target(coccl_plugins ALL
++    DEPENDS coccl_plugin_raw coccl_plugin_p2p coccl_plugin_sdp4bit)
++endif()
++
+ ## Set RCCL link options
+ ## Find out available memory
+ execute_process(
+@@ -867,11 +1206,17 @@ else()
+     math(EXPR memory_in_gb "${memory_max_string} / 1024")
+   endif()
+ endif()
+-## Reserve 16GB for each linker job. Limit max number of linker jobs to 16
++## Device linking is the dominant cost of a full build (several minutes even
++## for one arch), but it parallelizes poorly: 63 jobs measured 518s vs 485s
++## for 32 jobs on this machine, so keep the conservative 16GB-per-job default
++## and let the user override with -DCOCCL_LINK_JOBS=<n> if their setup scales.
++set(COCCL_LINK_JOBS "" CACHE STRING
++    "Parallel device-link jobs; empty = derive from available memory")
+ if (HAVE_PARALLEL_JOBS)
+-  math(EXPR num_linker_jobs "(${memory_in_gb} + 15) / 16")
+-  if (${num_linker_jobs} GREATER_EQUAL "16")
+-    set(num_linker_jobs "16")
++  if (COCCL_LINK_JOBS)
++    set(num_linker_jobs "${COCCL_LINK_JOBS}")
++  else()
++    math(EXPR num_linker_jobs "(${memory_in_gb} + 15) / 16")
+   endif()
+   message(STATUS "Use ${num_linker_jobs} jobs for linking")
+   target_link_options(rccl PRIVATE -parallel-jobs=${num_linker_jobs})       # Use multiple threads to link
+@@ -947,6 +1292,8 @@ file(COPY tools/msccl-unit-test-algorithms DESTINATION ${PROJECT_BINARY_DIR})
+ rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
+ rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/msccl-unit-test-algorithms DESTINATION ${CMAKE_INSTALL_DATADIR}/rccl)
+ 
++rocm_install(DIRECTORY ${PROJECT_BINARY_DIR}/compress DESTINATION ${CMAKE_INSTALL_DATADIR}/coccl)
++
+ file(COPY tools/built-in-topo DESTINATION ${PROJECT_BINARY_DIR})
+ set (BUILT_IN_XML_SOURCE_DIR "${PROJECT_BINARY_DIR}/built-in-topo")
+ set (BUILT_IN_XML_MAPPING_FILE "${BUILT_IN_XML_SOURCE_DIR}/topo_mapping_default.xml")
+diff --git a/Makefile b/Makefile
+index caed3d4..602b051 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,31 +1,168 @@
++# ============================================================================
++# RCCL + COCCL build dispatcher
+ #
+-# Copyright (c) 2015-2019, NVIDIA CORPORATION. All rights reserved.
++# Three COCCL implementations share one CMake build; pick the one to build:
+ #
+-# See LICENSE.txt for license information
++#   make              same as `make new`
++#   make new          COCCL v8 runtime (src/coccl-extend) + v8 compressor
++#                     plugins -> build-extend/, plugins in coccl_plugins/
++#   make legacy       old Haiguang/DCU COCCL port (src/misc/coccl and the
++#                     old-ABI sdp4bit_dcu plugin) -> build-legacy/
++#   make off          plain RCCL, both COCCL layers compiled out -> build-plain/
++#   make plugin       rebuild only the COCCL plugins of MODE (default new)
++#   make rccl         rebuild only librccl (skip the sdp4bit plugin)
++#   make dietgpu      build the dietgpu plugin against this build tree
++#   make install      build and install the mode selected by MODE
++#   make clean        remove build-extend/ build-legacy/ build-plain/
+ #
+-.PHONY : all clean
+-
+-default : src.build
+-install : src.install
+-BUILDDIR ?= $(abspath ./build)
+-ABSBUILDDIR := $(abspath $(BUILDDIR))
+-TARGETS := src pkg
+-clean: ${TARGETS:%=%.clean}
+-test.build: src.build
+-LICENSE_FILES := LICENSE.txt
+-LICENSE_TARGETS := $(LICENSE_FILES:%=$(BUILDDIR)/%)
+-lic: $(LICENSE_TARGETS)
+-
+-${BUILDDIR}/%.txt: %.txt
+-	@printf "Copying    %-35s > %s\n" $< $@
+-	mkdir -p ${BUILDDIR}
+-	cp $< $@
+-
+-src.%:
+-	${MAKE} -C src $* BUILDDIR=${ABSBUILDDIR}
+-
+-pkg.%:
+-	${MAKE} -C pkg $* BUILDDIR=${ABSBUILDDIR}
+-
+-pkg.debian.prep: lic
+-pkg.txz.prep: lic
++# Variables (all can also be given as environment variables):
++#   MODE=new|legacy|off       implementation used by plugin/install (new)
++#   JOBS=<n>                  parallel compile jobs (default: nproc)
++#   DTK=/opt/dtk              DTK installation (hipcc, amdclang, rocm libs)
++#   ARCH=gfx936               shorthand: sets GPU_TARGETS and COCCL_PLUGIN_ARCH
++#   GPU_TARGETS=              hip::device target list, i.e. the -offload-arch
++#                             set used for librccl, e.g. gfx936 or
++#                             "gfx936;gfx928".  Empty means "local GPU(s)
++#                             detected by CMake", else the CMake default
++#                             (gfx936).  One arch is the fast default.
++#   COCCL_PLUGIN_ARCH=        arch for the v8 compressor plugins; defaults to
++#                             the first GPU_TARGETS entry, else the local GPU
++#                             reported by rocminfo, else gfx936
++#   GENERATOR=                CMake generator (default: Unix Makefiles;
++#                             use "Ninja" in a fresh BUILD_DIR for faster
++#                             incremental builds)
++#   LAUNCHER=                 optional CMAKE_CXX_COMPILER_LAUNCHER, e.g.
++#                             ccache (must be installed)
++#   COCCL_LINK_JOBS=<n>       parallel device-link jobs (default: host RAM
++#                             in GB / 8; lower it if the link runs out of
++#                             memory)
++#   BUILD_DIR=                build directory (default: per-MODE dir)
++#   EXTRA_CMAKE_FLAGS=        extra -D... options passed to CMake
++#
++# Incremental builds do not re-run CMake unless the flags above changed; the
++# generated device sources are rewritten only when their content changes, so a
++# no-op `make` does not rebuild the library.
++# ============================================================================
++
++MODE   ?= new
++JOBS   ?= $(shell nproc 2>/dev/null || echo 8)
++DTK    ?= /opt/dtk
++CMAKE  ?= cmake
++CMAKE_GENERATOR ?= Unix Makefiles
++ARCH   ?=
++GPU_TARGETS ?=
++COCCL_PLUGIN_ARCH ?=
++COCCL_LINK_JOBS ?=
++LAUNCHER ?=
++
++ifneq ($(ARCH),)
++  GPU_TARGETS := $(ARCH)
++  COCCL_PLUGIN_ARCH := $(ARCH)
++endif
++
++ifeq ($(COCCL_PLUGIN_ARCH),)
++  ifneq ($(GPU_TARGETS),)
++    COCCL_PLUGIN_ARCH := $(firstword $(subst ;, ,$(GPU_TARGETS)))
++  else
++    COCCL_PLUGIN_ARCH := $(shell $(DTK)/bin/rocminfo 2>/dev/null | \
++      sed -n 's/^ *Name: *\(gfx[0-9a-zA-Z]*\)$$/\1/p' | head -1)
++    ifeq ($(COCCL_PLUGIN_ARCH),)
++      COCCL_PLUGIN_ARCH := gfx936
++    endif
++  endif
++endif
++
++# mode -> (build directory, COCCL_IMPL)
++ifeq ($(MODE),new)
++  MODE_DIR  := build-extend
++  MODE_IMPL := extend
++  PLUGIN_TARGET := coccl_plugins
++else ifeq ($(MODE),legacy)
++  MODE_DIR  := build-legacy
++  MODE_IMPL := legacy
++  PLUGIN_TARGET := compress_plugins
++else ifeq ($(MODE),off)
++  MODE_DIR  := build-plain
++  MODE_IMPL := off
++  PLUGIN_TARGET :=
++else
++  $(error MODE must be new, legacy or off (got '$(MODE)'))
++endif
++
++BUILD_DIR ?= $(MODE_DIR)
++
++CMAKE_FLAGS = \
++  -G "$(CMAKE_GENERATOR)" \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_CXX_COMPILER=$(DTK)/bin/hipcc \
++  -DCMAKE_C_COMPILER=$(DTK)/bin/amdclang \
++  -DCMAKE_PREFIX_PATH=$(DTK) \
++  -DCMAKE_TOOLCHAIN_FILE=$(CURDIR)/toolchain-linux.cmake \
++  -DBUILD_LOCAL_GPU_TARGET_ONLY=ON \
++  -DCOCCL_IMPL=$(MODE_IMPL) \
++  -DCOCCL_PLUGIN_ARCH=$(COCCL_PLUGIN_ARCH) \
++  $(if $(GPU_TARGETS),-DGPU_TARGETS=$(GPU_TARGETS)) \
++  $(if $(COCCL_LINK_JOBS),-DCOCCL_LINK_JOBS=$(COCCL_LINK_JOBS)) \
++  $(if $(LAUNCHER),-DCMAKE_CXX_COMPILER_LAUNCHER=$(LAUNCHER)) \
++  -DCMAKE_INSTALL_PREFIX=$(abspath $(BUILD_DIR))/rccl-install \
++  $(EXTRA_CMAKE_FLAGS)
++
++CMAKE_ARGS_STAMP = $(BUILD_DIR)/.coccl-cmake-args
++
++.PHONY: all new legacy off build configure rccl plugin dietgpu install clean help
++
++all: new
++
++new:
++	@$(MAKE) --no-print-directory build MODE=new
++
++legacy:
++	@$(MAKE) --no-print-directory build MODE=legacy
++
++off:
++	@$(MAKE) --no-print-directory build MODE=off
++
++# Re-run CMake only when the build directory is new or the flags changed.
++# `cmake --build` still triggers its own reconfigure when a CMakeLists/.cmake
++# file changed, so this cannot go stale.
++configure:
++	@mkdir -p $(BUILD_DIR)
++	@if [ ! -f $(BUILD_DIR)/CMakeCache.txt ] || \
++	    ! printf '%s\n' '$(CMAKE_FLAGS)' | \
++	      cmp -s - $(CMAKE_ARGS_STAMP) 2>/dev/null; then \
++	  echo "=== configuring $(BUILD_DIR)"; \
++	  $(CMAKE) -S . -B $(BUILD_DIR) $(CMAKE_FLAGS) && \
++	    printf '%s\n' '$(CMAKE_FLAGS)' > $(CMAKE_ARGS_STAMP); \
++	fi
++
++build: configure
++	@echo "=== COCCL build: MODE=$(MODE) impl=$(MODE_IMPL) dir=$(BUILD_DIR) jobs=$(JOBS) arch=$(COCCL_PLUGIN_ARCH) ==="
++	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS)
++
++
++# Librccl only: skips the (large) sdp4bit plugin, useful while iterating on
++# src/ or src/coccl-extend/.
++rccl: configure
++	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target rccl
++
++plugin: configure
++	@if [ -z "$(PLUGIN_TARGET)" ]; then echo "MODE=$(MODE) has no COCCL plugins"; exit 1; fi
++	@echo "=== rebuilding COCCL plugins: MODE=$(MODE) dir=$(BUILD_DIR) target=$(PLUGIN_TARGET) arch=$(COCCL_PLUGIN_ARCH) ==="
++	+$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target $(PLUGIN_TARGET)
++
++# dietgpu lives in its own CMake project but links against this build tree's
++# headers; build it with the same arch and parallelism.
++dietgpu: configure
++	+$(MAKE) -C src/coccl-extend/extensions/compressor_plugin/dietgpu \
++	  BUILDDIR=$(abspath $(BUILD_DIR)) \
++	  COCCL_CMAKE_JOBS=$(JOBS) \
++	  HIP_ARCH=$(COCCL_PLUGIN_ARCH)
++
++install: build
++	$(CMAKE) --install $(BUILD_DIR)
++
++clean:
++	rm -rf build-extend build-legacy build-plain
++
++help:
++	@sed -n '2,44p' $(firstword $(MAKEFILE_LIST)) | sed 's/^# \{0,1\}//'
+diff --git a/src/collectives.cc b/src/collectives.cc
+index 5fede7c..6e26ba9 100644
+--- a/src/collectives.cc
++++ b/src/collectives.cc
+@@ -12,7 +12,13 @@
+ #include "api_trace.h"
+ #include "hipprof/hip_prof_rccl_api.h"
+ 
++#include <fstream>
++#include <iostream>
++
+ #include "msccl/msccl_lifecycle.h"
++#if defined(COCCL_IMPL_EXTEND)
++#include "runtime/coccl_runtime.h"
++#endif
+ 
+ const char* ncclFuncToString(ncclFunc_t fn) {
+   switch (fn) {
+@@ -84,7 +90,7 @@ const char* ncclProtoToString(int proto) {
+ thread_local ncclP2pInfo_t g_ncclParentP2p = P2pInvalid;
+ NCCL_API(ncclResult_t, ncclAllGather, const void* sendbuff, void* recvbuff, size_t sendcount,
+     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
+-
++    
+ ncclResult_t ncclAllGather_impl(const void* sendbuff, void* recvbuff, size_t sendcount,
+     ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) {
+   struct NvtxParamsAllGather {
+@@ -100,24 +106,52 @@ ncclResult_t ncclAllGather_impl(const void* sendbuff, void* recvbuff, size_t sen
+   NvtxParamsAllGather payload{sendcount * ncclTypeSize(datatype), datatype};
+   NVTX3_FUNC_WITH_PARAMS(AllGather, AllGatherSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.sendbuff = sendbuff;
++  cocclCall.recvbuff = recvbuff;
++  cocclCall.count = sendcount;
++  cocclCall.datatype = datatype;
++  cocclCall.func = ncclFuncAllGather;
++  cocclCall.operation = cocclOperation::AllGather;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       sendbuff, nullptr, nullptr, recvbuff, nullptr, nullptr,
+       sendcount, datatype, 0, 0, ncclSum, mscclFuncAllGather, comm, stream);
+   }
+ 
++  NCCLCHECK(ncclAllGatherNaive(sendbuff, recvbuff, sendcount, datatype, comm, stream));
++
++  return ncclSuccess;
++}
++
++
++NCCL_API(ncclResult_t, ncclAllGatherNaive, const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream);
++
++ncclResult_t ncclAllGatherNaive(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, cudaStream_t stream) {
++  
+   struct ncclInfo info = { ncclFuncAllGather, "AllGather",
+     sendbuff, recvbuff, sendcount, datatype, ncclSum, 0, comm, stream, /* Args */
+     ALLGATHER_CHUNKSTEPS, ALLGATHER_SLICESTEPS };
+   RCCL_CB_SPAWNER_OBJECT(ncclAllGather, &info);
+   NCCLCHECK(ncclEnqueueCheck(&info));
++
+   return ncclSuccess;
+ }
+ 
++
+ NCCL_API(ncclResult_t, ncclAllReduce, const void* sendbuff, void* recvbuff, size_t count,
+     ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
+ 
+-
+ ncclResult_t ncclAllReduce_impl(const void* sendbuff, void* recvbuff, size_t count,
+     ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream) {
+   struct NvtxParamsAllReduce {
+@@ -135,12 +169,39 @@ ncclResult_t ncclAllReduce_impl(const void* sendbuff, void* recvbuff, size_t cou
+   NvtxParamsAllReduce payload{count * ncclTypeSize(datatype), op, datatype};
+   NVTX3_FUNC_WITH_PARAMS(AllReduce, AllReduceSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.sendbuff = sendbuff;
++  cocclCall.recvbuff = recvbuff;
++  cocclCall.count = count;
++  cocclCall.datatype = datatype;
++  cocclCall.op = op;
++  cocclCall.func = ncclFuncAllReduce;
++  cocclCall.operation = cocclOperation::AllReduce;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       sendbuff, nullptr, nullptr, recvbuff, nullptr, nullptr,
+       count, datatype, 0, 0, op, mscclFuncAllReduce, comm, stream);
+   }
+ 
++  NCCLCHECK(ncclAllReduceNaive(sendbuff, recvbuff, count, datatype, op, comm, stream));
++  
++  return ncclSuccess;
++}
++
++NCCL_API(ncclResult_t, ncclAllReduceNaive, const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
++
++ncclResult_t ncclAllReduceNaive(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream){
++
+   struct ncclInfo info = { ncclFuncAllReduce, "AllReduce",
+     sendbuff, recvbuff, count, datatype, op, 0, comm, stream, /* Args */
+     ALLREDUCE_CHUNKSTEPS, ALLREDUCE_SLICESTEPS };
+@@ -150,11 +211,9 @@ ncclResult_t ncclAllReduce_impl(const void* sendbuff, void* recvbuff, size_t cou
+ }
+ 
+ RCCL_PARAM(AllToAllPivotEnable, "ALL_TO_ALL_PIVOT_ENABLE", 0);
+-
+ NCCL_API(ncclResult_t, ncclAllToAll, const void* sendbuff, void* recvbuff, size_t count, ncclDataType_t datatype,
+   ncclComm_t comm, hipStream_t stream);
+ 
+-
+ ncclResult_t ncclAllToAll_impl(const void* sendbuff, void* recvbuff, size_t count, ncclDataType_t datatype,
+   ncclComm_t comm, hipStream_t stream) {
+   struct NvtxParamsAllToAll {
+@@ -170,6 +229,20 @@ ncclResult_t ncclAllToAll_impl(const void* sendbuff, void* recvbuff, size_t coun
+   NvtxParamsAllToAll payload{count * ncclTypeSize(datatype), datatype};
+   NVTX3_FUNC_WITH_PARAMS(AllToAll, AllToAllSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.sendbuff = sendbuff;
++  cocclCall.recvbuff = recvbuff;
++  cocclCall.count = count;
++  cocclCall.datatype = datatype;
++  cocclCall.operation = cocclOperation::AllToAll;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       sendbuff, nullptr, nullptr, recvbuff, nullptr, nullptr,
+@@ -378,8 +451,6 @@ ncclResult_t ncclReduce_impl(const void* sendbuff, void* recvbuff, size_t count,
+ 
+ NCCL_API(ncclResult_t, ncclReduceScatter, const void* sendbuff, void* recvbuff, size_t recvcount,
+     ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
+-
+-
+ ncclResult_t ncclReduceScatter_impl(const void* sendbuff, void* recvbuff, size_t recvcount,
+     ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream) {
+   struct NvtxParamsReduceScatter {
+@@ -397,12 +468,38 @@ ncclResult_t ncclReduceScatter_impl(const void* sendbuff, void* recvbuff, size_t
+   NvtxParamsReduceScatter payload{recvcount * ncclTypeSize(datatype), op, datatype};
+   NVTX3_FUNC_WITH_PARAMS(ReduceScatter, ReduceScatterSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.sendbuff = sendbuff;
++  cocclCall.recvbuff = recvbuff;
++  cocclCall.count = recvcount;
++  cocclCall.datatype = datatype;
++  cocclCall.op = op;
++  cocclCall.func = ncclFuncReduceScatter;
++  cocclCall.operation = cocclOperation::ReduceScatter;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       sendbuff, nullptr, nullptr, recvbuff, nullptr, nullptr,
+       recvcount, datatype, 0, 0, op, mscclFuncReduceScatter, comm, stream);
+   }
+ 
++  NCCLCHECK(ncclReduceScatterNaive(sendbuff,recvbuff, recvcount, datatype, op, comm, stream)); 
++  
++  return ncclSuccess;
++}
++
++NCCL_API(ncclResult_t, ncclReduceScatterNaive, const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream);
++
++ncclResult_t ncclReduceScatterNaive(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, cudaStream_t stream){
+   struct ncclInfo info = { ncclFuncReduceScatter, "ReduceScatter",
+     sendbuff, recvbuff, recvcount, datatype, op, 0, comm, stream, /* Args */
+     REDUCESCATTER_CHUNKSTEPS, REDUCESCATTER_SLICESTEPS };
+@@ -411,10 +508,10 @@ ncclResult_t ncclReduceScatter_impl(const void* sendbuff, void* recvbuff, size_t
+   return ncclSuccess;
+ }
+ 
++
+ NCCL_API(ncclResult_t, ncclScatter, const void* sendbuff, void* recvbuff, size_t recvcount, ncclDataType_t datatype, int root,
+     ncclComm_t comm, hipStream_t stream);
+ 
+-
+ ncclResult_t ncclScatter_impl(const void* sendbuff, void* recvbuff, size_t recvcount, ncclDataType_t datatype, int root,
+     ncclComm_t comm, hipStream_t stream) {
+     struct NvtxParamsScatter {
+@@ -476,12 +573,34 @@ ncclResult_t ncclSend_impl(const void* sendbuff, size_t count, ncclDataType_t da
+   NvtxParamsSendRecv payload{count * ncclTypeSize(datatype), peer, datatype};
+   NVTX3_FUNC_WITH_PARAMS(Send, SendRecvSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.sendbuff = sendbuff;
++  cocclCall.count = count;
++  cocclCall.datatype = datatype;
++  cocclCall.peer = peer;
++  cocclCall.func = ncclFuncSend;
++  cocclCall.operation = cocclOperation::SendRecv;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       sendbuff, nullptr, nullptr, nullptr, nullptr, nullptr,
+       count, datatype, 0, peer, ncclSum, mscclFuncSend, comm, stream);
+   }
+ 
++  NCCLCHECK(ncclSendNaive(sendbuff, count, datatype, peer, comm, stream));
++  return ncclSuccess;
++}
++NCCL_API(ncclResult_t, ncclSendNaive, const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, cudaStream_t stream);
++ncclResult_t ncclSendNaive(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, cudaStream_t stream){
+   struct ncclInfo info = { ncclFuncSend, "Send",
+     NULL, (void*)sendbuff, count, datatype, ncclSum, peer, comm, stream, /* Args */
+     1, 1 };
+@@ -502,16 +621,39 @@ ncclResult_t ncclRecv_impl(void* recvbuff, size_t count, ncclDataType_t datatype
+   NvtxParamsSendRecv payload{count * ncclTypeSize(datatype), peer, datatype};
+   NVTX3_FUNC_WITH_PARAMS(Recv, SendRecvSchema, payload)
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  cocclInfo cocclCall = {};
++  cocclCall.recvbuff = recvbuff;
++  cocclCall.count = count;
++  cocclCall.datatype = datatype;
++  cocclCall.peer = peer;
++  cocclCall.func = ncclFuncRecv;
++  cocclCall.operation = cocclOperation::SendRecv;
++  cocclCall.comm = comm;
++  cocclCall.stream = stream;
++  bool cocclEnqueued = false;
++  NCCLCHECK(cocclEnqueueCheck(&cocclCall, &cocclEnqueued));
++  if (cocclEnqueued) return ncclSuccess;
++#endif
++
+   if (mscclAvailable(comm->rank) && !mscclIsCaller()) {
+     return mscclEnqueueCheck(
+       nullptr, nullptr, nullptr, recvbuff, nullptr, nullptr,
+       count, datatype, 0, peer, ncclSum, mscclFuncRecv, comm, stream);
+   }
+ 
++  NCCLCHECK(ncclRecvNaive(recvbuff, count, datatype, peer, comm, stream));
++  return ncclSuccess;
++}
++
++
++NCCL_API(ncclResult_t, ncclRecvNaive, void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, cudaStream_t stream);
++ncclResult_t ncclRecvNaive(void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, cudaStream_t stream){
+   struct ncclInfo info = { ncclFuncRecv, "Recv",
+     NULL, recvbuff, count, datatype, ncclSum, peer, comm, stream, /* Args */
+     1, 1 };
+-    RCCL_CB_SPAWNER_OBJECT(ncclRecv, &info);
+   ncclResult_t ret;
+   NCCLCHECK(ncclGroupStart());
+   NCCLCHECKGOTO(ncclEnqueueCheck(&info), ret, exit);
+diff --git a/src/device/generate.py b/src/device/generate.py
+index c03abaf..b50cd49 100755
+--- a/src/device/generate.py
++++ b/src/device/generate.py
+@@ -1,7 +1,9 @@
+ #!/usr/bin/env python3
++import io
+ import os
+ import sys
+ import subprocess
++from contextlib import contextmanager
+ 
+ # Order of redops, tys, protos, algos must match src/include/device.h
+ all_colls =  ["AllGather","AllReduce","AllToAllPivot","Broadcast","Reduce","ReduceScatter","SendRecv"]
+@@ -13,18 +15,45 @@ all_unroll = ["2", "4"]
+ 
+ all_params = [all_colls, all_algos, all_protos, all_redops, all_tys, all_unroll]
+ 
++################################################################################
++# Buffered output with write-if-changed semantics.
++#
++# This script runs on every CMake configure.  Rewriting every generated file
++# unconditionally bumps its mtime, which makes the 130+ generated device
++# translation units look dirty and turns what should be a no-op incremental
++# build into a full rebuild of librccl.  Compare the contents instead and only
++# touch the file when it actually changed.
++_written_outputs = set()
++_changed_outputs = 0
++
++
++@contextmanager
++def output_file(path):
++  global _changed_outputs
++  buffer = io.StringIO()
++  yield buffer
++  data = buffer.getvalue()
++  _written_outputs.add(os.path.abspath(path))
++  try:
++    with open(path, "r") as f:
++      if f.read() == data:
++        return
++  except FileNotFoundError:
++    pass
++  temporary = path + ".tmp"
++  with open(temporary, "w") as f:
++    f.write(data)
++  os.replace(temporary, path)
++  _changed_outputs += 1
++  print("-- Generating %s" % path)
++
++
+ ################################################################################
+ # The first command line argument is the path to the directory to generate and
+ # populate.
+ 
+ gensrc = sys.argv[1]
+-
+-if os.path.exists(gensrc):
+-  for name in os.listdir(gensrc):
+-    os.remove(os.path.join(gensrc, name))
+-    #os.truncate(os.path.join(gensrc, name), 0)
+-else:
+-  os.makedirs(gensrc)
++os.makedirs(gensrc, exist_ok=True)
+ 
+ ################################################################################
+ # The command line argument is used as a regex to filter the functions
+@@ -298,8 +327,7 @@ primary_to_index = {fn: primary_funcs.index(fn) if fn in primary_funcs else -1 f
+ ################################################################################
+ 
+ # Generate <gensrc>/device_table.h
+-with open(os.path.join(gensrc, "device_table.h"), "w") as f:
+-  print("-- Generating %s" % os.path.join(gensrc, "device_table.h"))
++with output_file(os.path.join(gensrc, "device_table.h")) as f:
+   out = f.write
+ 
+   if is_ifc: func_declaration = "__device__ void"
+@@ -393,9 +421,7 @@ with open(os.path.join(gensrc, "device_table.h"), "w") as f:
+ 
+ # Generate <gensrc>/device_table.cpp
+ if is_colltrace:
+-  with open(os.path.join(gensrc, "device_table.cpp"), "w") as f:
+-    print("-- Generating %s" % os.path.join(gensrc, "device_table.cpp"))
+-
++  with output_file(os.path.join(gensrc, "device_table.cpp")) as f:
+     out = f.write
+     out('#include "nccl_common.h"\n#include "device.h"\n')
+     out("\n")
+@@ -412,9 +438,7 @@ if is_colltrace:
+     out("};\n")
+ 
+ # Generate <gensrc>/host_table.cpp
+-with open(os.path.join(gensrc, "host_table.cpp"), "w") as f:
+-  print("-- Generating %s" % os.path.join(gensrc, "host_table.cpp"))
+-
++with output_file(os.path.join(gensrc, "host_table.cpp")) as f:
+   out = f.write
+   out('#include "device.h"\n')
+   out("\n")
+@@ -480,9 +504,7 @@ ty_to_cxx = {
+ # Generate each <gensrc>/<impl>.cpp:
+ for name in name_to_funcs.keys():
+   (coll, fns) = name_to_funcs[name]
+-  with open(os.path.join(gensrc, name), "w") as f:
+-    print("-- Generating %s" % os.path.join(gensrc, name))
+-
++  with output_file(os.path.join(gensrc, name)) as f:
+     out = f.write
+     out(
+       '#include "common.h"\n'
+@@ -508,12 +530,23 @@ if is_msccl_kernels:
+   for redop in all_redops:
+     if redop in ("Sum", "Prod", "MinMax"):
+       for ty in all_tys:
+-        with open(os.path.join(gensrc, f"msccl_kernel_{redop}_{ty}.cpp"), "w") as f:
+-          print("-- Generating %s" % os.path.join(gensrc, f"msccl_kernel_{redop}_{ty}.cpp"))
+-
++        with output_file(os.path.join(gensrc, f"msccl_kernel_{redop}_{ty}.cpp")) as f:
+           out = f.write
+           out('#include "msccl_kernel_impl.h"\n#include "nccl_common.h"\n')
+           out(
+             "MSCCL_IMPL_KERNEL_ENTRY_FUNC_DEVREDOP_TYPE({redop}, {ty_cxx}, false);\n"
+             .format(redop=redop, ty_cxx=ty_to_cxx[ty])
+-          )
+\ No newline at end of file
++          )
++
++################################################################################
++# Drop outputs that the current configuration no longer produces (for example
++# device_table.cpp when COLLTRACE is off, or msccl kernels when MSCCL is off).
++
++for name in os.listdir(gensrc):
++  path = os.path.join(gensrc, name)
++  if os.path.isfile(path) and os.path.abspath(path) not in _written_outputs:
++    os.remove(path)
++    print("-- Removing stale %s" % path)
++
++print("-- Generated %d files (%d changed)" %
++      (len(_written_outputs), _changed_outputs))
+\ No newline at end of file
+diff --git a/src/graph/search.cc b/src/graph/search.cc
+index a88adf3..c3ffae4 100644
+--- a/src/graph/search.cc
++++ b/src/graph/search.cc
+@@ -787,7 +787,9 @@ ncclResult_t ncclTopoSearchRec(struct ncclTopoSystem* system, struct ncclTopoGra
+       // Also try to replay previous channel
+       int g;
+       NCCLCHECK(ncclTopoReplayGetGpu(system, graph, -1, &g));
+-      NCCLCHECK(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, FORCED_ORDER_REPLAY, time, -1, -1, g));
++      // Do not force the previous channel's order: replaying it verbatim yields duplicate
++      // ring paths on single-node XGMI systems (vendor fix 673861a, bug 85392).
++      NCCLCHECK(ncclTopoSearchTryGpu(system, graph, saveGraph, 0, backToNet, backToFirstRank, 0, time, -1, -1, g));
+     }
+     if (graph->sameChannels == 0 || graph->nChannels == 0) {
+       // Finally, try all other possibilities unless we are forced to use the same channels
+diff --git a/src/graph/topo.cc b/src/graph/topo.cc
+index 224f106..7390d37 100644
+--- a/src/graph/topo.cc
++++ b/src/graph/topo.cc
+@@ -415,7 +415,7 @@ ncclResult_t ncclTopoAddGpu(struct ncclXmlNode* xmlGpu, struct ncclTopoSystem* s
+   return ncclSuccess;
+ }
+ 
+-struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { NULL, PCI /* Default fallback value */ } };
++struct kvDict kvDictPciClass[] = { { "0x060400", PCI }, { "0x068000", NVS }, { "0x068001", CPU }, { "0x03", GPU }, { "0x02", NIC }, { "0x120000", GPU }, { "0x0b4000", GPU }, { NULL, PCI /* Default fallback value */ } };
+ struct kvDict kvDictPciGen[] = {
+   { "2.5 GT/s", 15 }, { "5 GT/s", 30 }, { "8 GT/s", 60 }, { "16 GT/s", 120 }, { "32 GT/s", 240 }, /* Kernel 5.6 and earlier */
+   { "2.5 GT/s PCIe", 15 }, { "5.0 GT/s PCIe", 30 }, { "8.0 GT/s PCIe", 60 }, { "16.0 GT/s PCIe", 120 }, { "32.0 GT/s PCIe", 240 }, { "64.0 GT/s PCIe", 480 },
+diff --git a/src/group.cc b/src/group.cc
+index eb4815c..f32acfe 100644
+--- a/src/group.cc
++++ b/src/group.cc
+@@ -17,6 +17,13 @@
+ 
+ #include "msccl/msccl_lifecycle.h"
+ 
++// COCCL increment: compressed collectives are queued by the hooks in the
++// collective *_impl functions while a group is open, and are executed (or
++// replayed natively) when the outermost group ends.
++#if defined(COCCL_IMPL_EXTEND)
++#include "runtime/coccl_group.h"
++#endif
++
+ __thread int ncclGroupDepth = 0; // depth of ncclGroupStart nesting
+ __thread ncclResult_t ncclGroupError = ncclSuccess;
+ __thread struct ncclComm* ncclGroupCommHead = nullptr;
+@@ -27,6 +34,14 @@ __thread struct ncclGroupJob ncclGroupJobMain;
+ __thread int ncclGroupBlocking = -1; /* default mode */
+ __thread bool ncclGroupJobAbortFlag = false;
+ 
++#if defined(COCCL_IMPL_EXTEND)
++static bool ncclGroupHasNativePendingWork() {
++  return ncclGroupCommHead != nullptr ||
++         ncclGroupCommPreconnectHead != nullptr ||
++         !ncclIntruQueueEmpty(&ncclAsyncJobs);
++}
++#endif
++
+ void* ncclAsyncJobMain(void* arg);
+ 
+ ncclResult_t ncclAsyncLaunch(
+@@ -111,9 +126,29 @@ NCCL_API(ncclResult_t, ncclGroupEnd);
+ ncclResult_t ncclGroupEnd_impl() {
+   ncclResult_t ret = ncclSuccess;
+   NVTX3_FUNC_RANGE_IN(nccl_domain);
++#if defined(COCCL_IMPL_EXTEND)
++  // COCCL: once the outermost group is about to close, either replay every
++  // queued compressed call through the native path (when the group also holds
++  // native work, so ordering is preserved) or drain them through COCCL after
++  // RCCL's own group launch.
++  const bool cocclOutermost = (ncclGroupDepth == 1);
++  if (cocclOutermost && cocclGroupHasPending()) {
++    const ncclResult_t prepareResult =
++        cocclGroupPrepareEnd(ncclGroupHasNativePendingWork());
++    if (ncclGroupError == ncclSuccess) ncclGroupError = prepareResult;
++  }
++#endif
+   NCCLCHECKGOTO(ncclGroupEndInternal(), ret, exit);
++#if defined(COCCL_IMPL_EXTEND)
++  if (ret == ncclSuccess && cocclOutermost && cocclGroupHasPending()) {
++    NCCLCHECKGOTO(cocclGroupDrain(), ret, exit);
++  }
++#endif
+   TRACE_CALL("ncclGroupEnd()");
+ exit:
++#if defined(COCCL_IMPL_EXTEND)
++  if (ret != ncclSuccess) cocclGroupAbort();
++#endif
+   return ret;
+ }
+ 
+diff --git a/src/include/nccl_common.h b/src/include/nccl_common.h
+index 336c6cd..360b360 100644
+--- a/src/include/nccl_common.h
++++ b/src/include/nccl_common.h
+@@ -35,6 +35,16 @@ typedef enum {
+   NCCL_VERBS = 0x8000,
+   NCCL_TASK = 0x40000000,
+   NCCL_SDMA = 0x80000000,
++  NCCL_COMPRESS = 0x28000,  // 163840
++  // COCCL increment. Kept in RCCL's free bits: 0x10000 and 0x40000-0x400000.
++  COCCL_INIT = 0x10000,
++  COCCL_RUNTIME = 0x40000,
++  COCCL_PIPELINE = 0x80000,
++  COCCL_COMPRESS = 0x100000,
++  COCCL_MEMORY = 0x200000,
++  COCCL_TUNING = 0x400000,
++  COCCL_ALL = COCCL_INIT | COCCL_RUNTIME | COCCL_PIPELINE |
++      COCCL_COMPRESS | COCCL_MEMORY | COCCL_TUNING,
+   NCCL_ALL = ~0
+ } ncclDebugLogSubSys;
+ 
+diff --git a/src/init.cc b/src/init.cc
+index b6a2141..be3cb12 100644
+--- a/src/init.cc
++++ b/src/init.cc
+@@ -38,6 +38,11 @@
+ #include "graph/xml.h"
+ #include "archinfo.h"
+ #include "param.h"
++#if defined(COCCL_IMPL_EXTEND)
++#include "runtime/coccl_init.h"
++#elif defined(COCCL_IMPL_LEGACY)
++#include "coccl/compress.h"
++#endif
+ 
+ // [RCCL]
+ #include "git_version.h"
+@@ -1907,6 +1912,7 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
+   int cudaDev = job->cudaDev;
+   int* parentRanks = NULL;
+   int cudaArch;
++
+   uint64_t timers[TIMERS_INIT_COUNT];
+   int64_t stackSize;
+   hipDeviceProp_t devProp;
+@@ -2027,6 +2033,14 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
+     NCCLCHECK(comm->tuner->init(comm->nRanks, comm->nNodes, ncclDebugLog, &comm->tunerContext));
+   }
+ 
++#if defined(COCCL_IMPL_EXTEND)
++  INFO(NCCL_INIT, "COCCL INIT");
++  NCCLCHECKGOTO(cocclInit(comm), res, fail);
++#elif defined(COCCL_IMPL_LEGACY)
++  INFO(NCCL_INIT, "COCCL legacy compress init");
++  NCCLCHECKGOTO(ncclCompressInit(comm), res, fail);
++#endif
++
+   // update communicator state
+   comm->initState = ncclSuccess;
+   timers[TIMER_INIT_TOTAL] = clockNano() - timers[TIMER_INIT_TOTAL];
+@@ -2630,6 +2644,13 @@ ncclResult_t ncclCommDestroy_impl(ncclComm_t comm) {
+   comm->destroyFlag = 1;
+   /* init thread must be joined before we destroy the comm. */
+   NCCLCHECK(ncclCommEnsureReady(comm));
++#if defined(COCCL_IMPL_EXTEND)
++  const ncclResult_t cocclDestroyResult = cocclDestroy(comm);
++  if (cocclDestroyResult != ncclSuccess) {
++    WARN("COCCL destroy failed (%s); continuing comm teardown",
++         ncclGetErrorString(cocclDestroyResult));
++  }
++#endif
+   NCCLCHECKGOTO(ncclCalloc(&job, 1), res, fail);
+   job->comm = comm;
+   NCCLCHECKGOTO(ncclAsyncLaunch(&job->base, commReclaim, NULL, free, comm), res, fail);
+@@ -2779,6 +2800,15 @@ ncclResult_t ncclCommGetAsyncError_impl(ncclComm_t comm, ncclResult_t *asyncErro
+ 
+   *asyncError = __atomic_load_n(&comm->asyncResult, __ATOMIC_ACQUIRE);
+   if (*asyncError == ncclSuccess && comm->proxyState) *asyncError = __atomic_load_n(&comm->proxyState->asyncResult, __ATOMIC_ACQUIRE);
++
++#if defined(COCCL_IMPL_EXTEND)
++  /* if there is linked group job, we should complete it. */
++  if (*asyncError == ncclSuccess && comm->groupJob) {
++    NCCLCHECK(ncclGroupJobComplete(comm->groupJob));
++    comm->groupJob = NULL;
++  }
++#endif
++
+   return ncclSuccess;
+ }
+ 
+diff --git a/src/nccl.h.in b/src/nccl.h.in
+index cb90aef..b3ae77f 100644
+--- a/src/nccl.h.in
++++ b/src/nccl.h.in
+@@ -12,6 +12,10 @@
+ #include <hip/hip_runtime.h>
+ #include <hip/hip_fp16.h>
+ 
++typedef hipStream_t hipStream_t;
++typedef hipError_t cudaError_t;
++typedef hipMemPool_t cudaMemPool_t;
++
+ #define NCCL_MAJOR ${NCCL_MAJOR}
+ #define NCCL_MINOR ${NCCL_MINOR}
+ #define NCCL_PATCH ${NCCL_PATCH}
+@@ -543,6 +547,59 @@ ncclResult_t pncclAllReduce(const void* sendbuff, void* recvbuff, size_t count,
+     ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t  ncclAllReduceNaive(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pncclAllReduceNaive(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, hipStream_t stream);
++
++
++ncclResult_t  cocclAllReduceRing(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceRing(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm, hipStream_t stream);
++
++
++ncclResult_t cocclAllReduceOneShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceOneShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++
++ncclResult_t cocclAllReduceTwoShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceTwoShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceTripleShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceTripleShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceCompTwoShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceCompTwoShot(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceCompTwoShotOverlap(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceCompTwoShotOverlap(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceCompTripleShot(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceCompTripleShot(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceCompTripleShotTLOverlap(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceCompTripleShotTLOverlap(const void* sendbuff, void* recvbuff, size_t count,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclAllReduceRecDoub(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclAllReduceRecDoub(const void* sendbuff, void* recvbuff, size_t count,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
+ /*! @brief      Reduce-Scatter
+     @details    Reduces data in *sendbuff* using *op* operation and leaves reduced result
+                 scattered over the devices so that *recvbuff* on rank i will contain the i-th
+@@ -568,6 +625,98 @@ ncclResult_t pncclReduceScatter(const void* sendbuff, void* recvbuff,
+     hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t  ncclReduceScatterNaive(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++/*! @cond       include_hidden */
++ncclResult_t pncclReduceScatterNaive(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++
++ncclResult_t  cocclReduceScatterRing(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++ncclResult_t pcocclReduceScatterRing(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++
++ncclResult_t cocclReduceScatterOneShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++ncclResult_t pcocclReduceScatterOneShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++
++ncclResult_t cocclReduceScatterTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterTripleShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterTripleShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompRing(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompRing(const void* sendbuff, void* recvbuff,
++    size_t recvcount, ncclDataType_t datatype, ncclRedOp_t op, ncclComm_t comm,
++    hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompOneShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompOneShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompOneShotOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompOneShotOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, 
++    hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++    ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompTwoShotOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompTwoShotOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompTwoShotTLOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompTwoShotTLOverlap(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompTripleShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompTripleShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompInterTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompInterTwoShot(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterComp(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterComp(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterRecHalv(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterRecHalv(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++
++ncclResult_t cocclReduceScatterCompRecHalv(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
++ncclResult_t pcocclReduceScatterCompRecHalv(const void* sendbuff, void* recvbuff, size_t recvcount,
++  ncclDataType_t datatype, ncclRedOp_t op, ncclComm* comm, hipStream_t stream);
+ /*! @brief      All-Gather
+     @details    Each device gathers *sendcount* values from other GPUs into *recvbuff*,
+                 receiving data from rank i at offset i*sendcount.
+@@ -589,6 +738,52 @@ ncclResult_t pncclAllGather(const void* sendbuff, void* recvbuff, size_t sendcou
+     ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t  ncclAllGatherNaive(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pncclAllGatherNaive(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++
++ncclResult_t cocclAllGatherTwoShotInterAGIntraAG(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherTwoShotInterAGIntraAG(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherTwoShotInterAGIntraSR(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherTwoShotInterAGIntraSR(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherTwoShotInterSRIntraAG(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherTwoShotInterSRIntraAG(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherTwoShotInterSRIntraSR(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherTwoShotInterSRIntraSR(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllGatherComp(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherComp(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherCompRing(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherCompRing(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherCompTwoShot(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherCompTwoShot(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t cocclAllGatherCompOverlap(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclAllGatherCompOverlap(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
+ /*! @brief      Send
+     @details    Send data from *sendbuff* to rank *peer*.
+                 Rank *peer* needs to call ncclRecv with the same *datatype* and the same *count*
+@@ -611,6 +806,17 @@ ncclResult_t pncclSend(const void* sendbuff, size_t count, ncclDataType_t dataty
+     ncclComm_t comm, hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t cocclSendComp(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclSendComp(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++
++
++ncclResult_t ncclSendNaive(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++  ncclComm_t comm, hipStream_t stream);
++ncclResult_t pncclSendNaive(const void* sendbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++
+ /*! @brief      Receive
+     @details    Receive data from rank *peer* into *recvbuff*.
+                 Rank *peer* needs to call ncclSend with the same datatype and the same count
+@@ -633,6 +839,16 @@ ncclResult_t pncclRecv(void* recvbuff, size_t count, ncclDataType_t datatype, in
+     ncclComm_t comm, hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t  cocclRecvDecomp(void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++ncclResult_t pcocclRecvDecomp(void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t pncclRecvNaive(void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++ncclResult_t  ncclRecvNaive(void* recvbuff, size_t count, ncclDataType_t datatype, int peer,
++    ncclComm_t comm, hipStream_t stream);
++
+ /*! @brief      Gather
+     @details    Root device gathers *sendcount* values from other GPUs into *recvbuff*,
+                 receiving data from rank i at offset i*sendcount.
+@@ -680,6 +896,8 @@ ncclResult_t pncclScatter(const void* sendbuff, void* recvbuff,
+     hipStream_t stream);
+ /*! @endcond */
+ 
++
++
+ /*! @brief      All-To-All
+     @details    Device (i) send (j)th block of data to device (j) and be placed as (i)th
+                 block. Each block for sending/receiving has *count* elements, which means
+@@ -701,6 +919,41 @@ ncclResult_t pncclAllToAll(const void* sendbuff, void* recvbuff, size_t count,
+     ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
+ /*! @endcond */
+ 
++ncclResult_t  cocclAllToAllPivot(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllPivot(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllCompPivot(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllCompPivot(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllComp(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllComp(const void* sendbuff, void* recvbuff, size_t sendcount,
++    ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllCompOverlap(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllCompOverlap(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllInter(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllInter(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllOnlyInter(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  cocclAllToAllOnlyInter(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
++ncclResult_t  cocclAllToAllRing(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++ncclResult_t  pcocclAllToAllRing(const void* sendbuff, void* recvbuff, size_t sendcount,
++  ncclDataType_t datatype, ncclComm_t comm, hipStream_t stream);
++
+ /*! @brief      All-To-Allv
+     @details    Device (i) sends sendcounts[j] of data from offset sdispls[j]
+                 to device (j). At the same time, device (i) receives recvcounts[j] of data
+@@ -1180,4 +1433,4 @@ ncclResult_t pncclGroupSimulateEnd(ncclSimInfo_t* simInfo);
+ } // end extern "C"
+ #endif
+ 
+-#endif // end include guard
+\ No newline at end of file
++#endif // end include guard
+diff --git a/src/register.cc b/src/register.cc
+index 980df6e..12a1851 100644
+--- a/src/register.cc
++++ b/src/register.cc
+@@ -110,6 +110,7 @@ NCCL_PARAM(LocalRegister, "LOCAL_REGISTER", 1);
+ 
+ ncclResult_t ncclRegister(struct ncclComm* comm, void* data, size_t size, void** handle) {
+   if (!ncclParamLocalRegister()) return ncclSuccess;
++  INFO(NCCL_INIT, "Registering %p size %zu", data, size);
+   struct ncclRegCache* cache = &comm->regCache;
+   uintptr_t pageSize = cache->pageSize;
+   uintptr_t addr = (uintptr_t)data & -pageSize;

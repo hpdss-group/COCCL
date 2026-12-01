@@ -71,6 +71,11 @@ ncclResult_t cocclBuildAllToAllFrameExchanges(
           !cocclFrameMetadataValid(recv, frameStrideBytes) ||
           !frameSlot(sendBase, frameIndex, frameStrideBytes, &sendSlot) ||
           !frameSlot(recvBase, frameIndex, frameStrideBytes, &recvSlot)) {
+        WARN("COCCL a2a frame metadata invalid: idx=%zu peer=%d send=%llu/%u "
+             "recv=%llu/%u stride=%zu frames=%zu sendBase=%p recvBase=%p",
+             frameIndex, peer, (unsigned long long)send.payloadBytes,
+             send.encoding, (unsigned long long)recv.payloadBytes,
+             recv.encoding, frameStrideBytes, frames, sendBase, recvBase);
         return ncclInvalidUsage;
       }
       exchanges[(*exchangeCount)++] = {
@@ -108,6 +113,11 @@ ncclResult_t cocclBuildAllGatherFrameExchanges(
           !cocclFrameMetadataValid(recv, frameStrideBytes) ||
           !frameSlot(sendBase, frame, frameStrideBytes, &sendSlot) ||
           !frameSlot(recvBase, recvIndex, frameStrideBytes, &recvSlot)) {
+        WARN("COCCL ag frame metadata invalid: idx=%zu peer=%d send=%llu/%u "
+             "recv=%llu/%u stride=%zu frames=%zu sendBase=%p recvBase=%p",
+             recvIndex, peer, (unsigned long long)send.payloadBytes,
+             send.encoding, (unsigned long long)recv.payloadBytes,
+             recv.encoding, frameStrideBytes, localFrames, sendBase, recvBase);
         return ncclInvalidUsage;
       }
       exchanges[(*exchangeCount)++] = {
@@ -130,6 +140,10 @@ ncclResult_t cocclCommitFrameExchange(
                    exchange.slotBytes) ||
         !validSlot(exchange.recvSlot, exchange.recvBytes,
                    exchange.slotBytes)) {
+      WARN("COCCL frame exchange invalid: peer=%d sendBytes=%zu recvBytes=%zu "
+           "slotBytes=%zu sendSlot=%p recvSlot=%p",
+           exchange.peer, exchange.sendBytes, exchange.recvBytes,
+           exchange.slotBytes, exchange.sendSlot, exchange.recvSlot);
       return ncclInvalidArgument;
     }
   }
@@ -167,5 +181,9 @@ ncclResult_t cocclCommitFrameExchange(
   }
 
   const ncclResult_t endResult = ncclGroupEnd();
+  if (ret != ncclSuccess || endResult != ncclSuccess) {
+    WARN("COCCL frame exchange commit failed: replay=%d groupEnd=%d count=%zu",
+         (int)ret, (int)endResult, count);
+  }
   return ret == ncclSuccess ? endResult : ret;
 }

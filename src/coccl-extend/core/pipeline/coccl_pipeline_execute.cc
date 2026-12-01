@@ -7,12 +7,128 @@
 
 #include <stdlib.h>
 
+#include <chrono>
 #include <map>
 #include <new>
+#include <vector>
 
 using namespace cocclPipelineInternal;
 
 namespace {
+
+// COCCL_PIPELINE_TRACE=1 prints one host-time line per pipeline stage.
+// Diagnostic only, and deliberately synchronise-free: a device synchronise
+// between framed-exchange stages deadlocks on this stack, so the numbers show
+// host-side stall time (including blocking waits inside p2p), not GPU time.
+bool pipelineTraceEnabled() {
+  static const bool enabled = [] {
+    const char* value = getenv("COCCL_PIPELINE_TRACE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  }();
+  return enabled;
+}
+
+struct cocclPipelineTraceEntry {
+  int stageKind;
+  double ms;
+};
+
+thread_local std::vector<cocclPipelineTraceEntry> traceEntries;
+
+// COCCL_STAGE_GPU_TIME=1 records a CUDA event pair around every stage so the
+// flush prints per-stage device milliseconds.  Diagnostic only: it allocates
+// two events per stage per call and synchronises in flushStageGpuTime().
+struct cocclPipelineGpuTraceEntry {
+  int stageKind;
+  cudaEvent_t start;
+  cudaEvent_t end;
+};
+
+thread_local std::vector<cocclPipelineGpuTraceEntry> gpuTraceEntries;
+
+bool stageGpuTimeEnabled() {
+  static const bool enabled = [] {
+    const char* value = getenv("COCCL_STAGE_GPU_TIME");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  }();
+  return enabled;
+}
+
+const char* stageKindName(int kind) {
+  static const char* names[] = {
+      "compress", "alltoall", "allgather", "decompreducecomp",
+      "decompressreduce", "decompress", "reducescatter", "pack", "unpack",
+      "sendrecv"};
+  return kind >= 0 && kind < kCocclPipelineStageKindCount
+      ? names[kind] : "?";
+}
+
+double hostNowMs() {
+  using clock = std::chrono::steady_clock;
+  return std::chrono::duration<double, std::milli>(
+      clock::now().time_since_epoch()).count();
+}
+
+ncclResult_t runStage(const cocclPipelineStageContext* context,
+                      const cocclPipelineStage* stage,
+                      cocclPipelineEdge* edge,
+                      const cocclPipelineStageOutput* output,
+                      cudaStream_t stream) {
+  const bool trace = pipelineTraceEnabled();
+  const bool timed = stageGpuTimeEnabled();
+  if (!trace && !timed) {
+    return cocclExecutePipelineStage(context, stage, edge, output, stream);
+  }
+  const double start = hostNowMs();
+  cocclPipelineGpuTraceEntry entry = {(int)stage->kind, nullptr, nullptr};
+  if (timed &&
+      (cudaEventCreate(&entry.start) != cudaSuccess ||
+       cudaEventCreate(&entry.end) != cudaSuccess)) {
+    return ncclUnhandledCudaError;
+  }
+  if (timed) (void)cudaEventRecord(entry.start, stream);
+  const ncclResult_t result =
+      cocclExecutePipelineStage(context, stage, edge, output, stream);
+  if (timed) (void)cudaEventRecord(entry.end, stream);
+  if (trace) traceEntries.push_back({(int)stage->kind, hostNowMs() - start});
+  if (timed) gpuTraceEntries.push_back(entry);
+  return result;
+}
+
+void flushStageGpuTime(const cocclPipelineSpec* spec, const char* driver,
+                       int depth) {
+  if (!stageGpuTimeEnabled() || gpuTraceEntries.empty()) return;
+  double total = 0.0;
+  for (const cocclPipelineGpuTraceEntry& entry : gpuTraceEntries) {
+    float ms = 0.0f;
+    if (cudaEventSynchronize(entry.end) == cudaSuccess) {
+      (void)cudaEventElapsedTime(&ms, entry.start, entry.end);
+    }
+    total += ms;
+    WARN("COCCL gpu %s driver=%s depth=%d stage=%s %.3f ms", spec->name,
+         driver, depth, stageKindName(entry.stageKind), ms);
+    (void)cudaEventDestroy(entry.start);
+    (void)cudaEventDestroy(entry.end);
+  }
+  WARN("COCCL gpu %s driver=%s depth=%d TOTAL %.3f ms", spec->name, driver,
+       depth, total);
+  gpuTraceEntries.clear();
+}
+
+void flushTrace(const cocclPipelineSpec* spec, const char* driver, int depth) {
+  if (!pipelineTraceEnabled() || traceEntries.empty()) return;
+  double total = 0.0;
+  for (const cocclPipelineTraceEntry& entry : traceEntries) {
+    total += entry.ms;
+  }
+  INFO(NCCL_COLL, "COCCL trace %s driver=%s depth=%d TOTAL %.3f ms",
+       spec->name, driver, depth, total);
+  for (const cocclPipelineTraceEntry& entry : traceEntries) {
+    INFO(NCCL_COLL, "COCCL trace %s stage=%s %.3f ms", spec->name,
+         stageKindName(entry.stageKind), entry.ms);
+  }
+  traceEntries.clear();
+}
 
 thread_local std::map<ncclComm_t, cocclPipelineResources*> resourcesByComm;
 
@@ -242,14 +358,14 @@ ncclResult_t runSerial(const cocclPipelineContext& context,
     const cocclPipelineStageOutput output = {
         tempPtr(context, workspace, 0, context.plan.inputStagingTemp),
         edge.bytes, nullptr, 0};
-    NCCLCHECK(cocclExecutePipelineStage(
+    NCCLCHECK(runStage(
         &stageContext, &pack, &edge, &output,
         context.spec->stream));
   }
   for (int stage = 0; stage < context.spec->stageCount; ++stage) {
     const cocclPipelineStageOutput output =
         stageOutput(context, workspace, stage, 0);
-    NCCLCHECK(cocclExecutePipelineStage(
+    NCCLCHECK(runStage(
         &stageContext, context.spec->stages + stage, &edge,
         &output, context.spec->stream));
   }
@@ -259,7 +375,7 @@ ncclResult_t runSerial(const cocclPipelineContext& context,
         static_cast<char*>(context.spec->output) +
             context.slices[0].byteOffset,
         edge.bytes, nullptr, 0};
-    NCCLCHECK(cocclExecutePipelineStage(
+    NCCLCHECK(runStage(
         &stageContext, &unpack, &edge, &output,
         context.spec->stream));
   }
@@ -283,7 +399,7 @@ inline ncclResult_t packSlice(
       tempPtr(context, workspace, slice,
               context.plan.inputStagingTemp),
       edge->bytes, nullptr, 0};
-  NCCLCHECK(cocclExecutePipelineStage(
+  NCCLCHECK(runStage(
       &stageContext, &pack, edge, &packOutput,
       resources->streams[cocclPipelinePhasePack]));
   NCCLCHECK(recordPhase(resources, cocclPipelinePhasePack, slice));
@@ -302,7 +418,7 @@ inline ncclResult_t unpackSlice(
       static_cast<char*>(context.spec->output) +
           context.slices[slice].byteOffset,
       edge->bytes, nullptr, 0};
-  NCCLCHECK(cocclExecutePipelineStage(
+  NCCLCHECK(runStage(
       &stageContext, &unpack, edge, &unpackOutput,
       resources->streams[cocclPipelinePhaseUnpack]));
   if (reusesOutputRaw) {
@@ -354,7 +470,7 @@ ncclResult_t runFramedOverlap(
     }
     const cocclPipelineStageOutput output =
         stageOutput(context, workspace, 0, slice);
-    NCCLCHECK(cocclExecutePipelineStage(
+    NCCLCHECK(runStage(
         &stageContext, context.spec->stages, &edge, &output,
         resources->streams[phase]));
     if (reusesInputRaw) {
@@ -412,7 +528,7 @@ ncclResult_t runFramedOverlap(
       cocclPipelineEdge& edge = resources->slices[slice].edge;
       const cocclPipelineStageOutput output =
           stageOutput(context, workspace, stage, slice);
-      NCCLCHECK(cocclExecutePipelineStage(
+      NCCLCHECK(runStage(
           &stageContext, context.spec->stages + stage,
           &edge, &output, resources->streams[phase]));
       NCCLCHECK(recordPhase(resources, phase, slice));
@@ -477,7 +593,7 @@ ncclResult_t runOverlap(const cocclPipelineContext& context,
       }
       const cocclPipelineStageOutput output =
           stageOutput(context, workspace, stage, slice);
-      NCCLCHECK(cocclExecutePipelineStage(
+      NCCLCHECK(runStage(
           &stageContext, context.spec->stages + stage, &edge,
           &output, resources->streams[phase]));
       if (reusesInputRaw && stage == 0) {
@@ -514,16 +630,23 @@ static ncclResult_t cocclRunPipelineWithLayout(
       spec, requestedDepth, targetSliceBytes, maxDepth, &execution));
   cocclPipelineContext& context = execution.context;
   const bool framed = pipelineUsesFramedCompressor(spec);
+  const char* driver = "serial";
   ncclResult_t result = ncclSuccess;
   if (context.depth == 1) {
     result = runSerial(context, execution.workspace);
   } else if (framed) {
+    driver = "framed-overlap";
     result = runFramedOverlap(
         context, execution.workspace, execution.resources);
   } else {
+    driver = "overlap";
     result = runOverlap(context, execution.workspace, execution.resources);
   }
 
+  if (result == ncclSuccess) {
+    flushTrace(spec, driver, context.depth);
+    flushStageGpuTime(spec, driver, context.depth);
+  }
   if (result != ncclSuccess) (void)cudaDeviceSynchronize();
   const ncclResult_t release = releaseExecution(&execution, spec->stream);
   return result == ncclSuccess ? release : result;

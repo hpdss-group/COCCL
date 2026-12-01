@@ -12,7 +12,16 @@
 #include "fast_hadamard_transform_common.h"
 #include "fast_hadamard_transform_special.h"
 #include "static_switch.h"
+#include "cuda_rt_compat.h"
 #include <algorithm>
+
+#ifdef __HIP_PLATFORM_AMD__
+// ROCm port: HIP clang rejects a dependent expression (Ktraits::kNThreads) as a
+// launch bound, and the value is only an occupancy hint.
+#define COCCL_HADAMARD_LAUNCH_BOUNDS(x)
+#else
+#define COCCL_HADAMARD_LAUNCH_BOUNDS(x) __launch_bounds__(x)
+#endif
 #define CHECK(call)														\
 do																		\
 {																		\
@@ -73,7 +82,7 @@ __device__ __forceinline__ void hadamard_mult_thread_chunk_40(float x[kNChunks][
 }
 
 template<typename Ktraits>
-__global__ __launch_bounds__(Ktraits::kNThreads)
+__global__ COCCL_HADAMARD_LAUNCH_BOUNDS(Ktraits::kNThreads)
 void fast_hadamard_transform_kernel(HadamardParamsBase params) {
     constexpr int kNThreads = Ktraits::kNThreads;
     constexpr int kNElts = Ktraits::kNElts;
@@ -157,8 +166,15 @@ void fast_hadamard_transform_launch(HadamardParamsBase &params, cudaStream_t str
     dim3 grid(params.batch);
     auto kernel = &fast_hadamard_transform_kernel<Ktraits>;
     if (kSmemSize >= 48 * 1024) {
+#ifdef __HIP_PLATFORM_AMD__
+        // HIP's hipFuncSetAttribute takes a plain function pointer.
+        CHECK(cudaFuncSetAttribute(
+            reinterpret_cast<const void*>(kernel),
+            cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
+#else
         CHECK(cudaFuncSetAttribute(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize));
+#endif
         }
     kernel<<<grid, Ktraits::kNThreads, kSmemSize, stream>>>(params);
     CHECK(cudaGetLastError());

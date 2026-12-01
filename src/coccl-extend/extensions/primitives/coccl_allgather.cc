@@ -5,7 +5,17 @@
 #include "core/runtime/coccl_prepared_call.h"
 #include "comm.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 namespace {
+
+// Leg isolation for diagnosis: "inter" or "intra" runs one gather only. The
+// result is not a correct AllGather, so timing is all those modes are for.
+const char* legVariant() {
+  const char* value = getenv("COCCL_AG_TWOSHOT_LEGS");
+  return value == nullptr ? "" : value;
+}
 
 bool uniformHierarchy(ncclComm_t comm) {
   if (comm->nNodes <= 1 || comm->localRanks <= 1 ||
@@ -30,18 +40,34 @@ ncclResult_t executeOneShot(const cocclPreparedCall* prepared) {
   return cocclRunPipeline(&spec);
 }
 
+// Two-shot AllGather: ship the compressed local chunk 1:1 across the node
+// boundary, then distribute the (own, remote) pair inside each node. The two
+// gather legs leave the chunks in child-comm order, so the trailing decompress
+// reorders them to global rank order. The permutation comes from the
+// topology-derived tables (see coccl_comm.h): rank arithmetic only matches a
+// node-major mapping and misroutes a round-robin one.
 ncclResult_t executeTwoShot(const cocclPreparedCall* prepared) {
   const cocclInfo& info = prepared->info;
   if (!uniformHierarchy(info.comm)) return ncclInvalidUsage;
 
   cocclHierarchicalComms hierarchy;
   NCCLCHECK(cocclCommGetHierarchicalComms(info.comm, &hierarchy));
+  // Deviation from 2.27: the two-shot local chunk uses the operation's
+  // default compressor, which is what the v3/training policies configure.
   void* const compressor = prepared->compressors.get(
-      cocclCompressionScope::Inter);
+      cocclCompressionScope::Default);
   cocclPipelineStage stages[4];
-  const cocclPipelineSpec spec = cocclBuildAllGatherSpec(
+  cocclPipelineSpec spec = cocclBuildAllGatherSpec(
       info, cocclAlgorithmAllGatherTwoShot, compressor,
       hierarchy.interComm, hierarchy.intraComm, stages);
+  spec.inputChunkPosition = hierarchy.inputChunkPosition;
+  spec.outputChunkOwner = hierarchy.outputChunkOwner;
+  if (strcmp(legVariant(), "inter") == 0) {
+    spec.stageCount = 2;
+  } else if (strcmp(legVariant(), "intra") == 0) {
+    stages[1] = stages[2];
+    spec.stageCount = 2;
+  }
   return cocclRunPipeline(&spec);
 }
 

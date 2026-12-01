@@ -12,3 +12,7 @@ ncclcomp.*
 .DS_Store
 *.gcov
 /coverage/
+
+# dcu/: the RCCL 2.22.3 source tree is provided by the user (see dcu/README.md)
+/dcu/rccl-fork/*
+!/dcu/rccl-fork/.gitkeep

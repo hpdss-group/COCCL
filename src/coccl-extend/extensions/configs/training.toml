@@ -62,5 +62,6 @@ profile_min_bytes = 3145728
 profile_max_bytes = 201326592
 warmup = 3
 iterations = 10
+all_gather_algorithm = "auto"
 reduce_scatter_algorithm = "auto"
 all_reduce_algorithm = "auto"

@@ -116,10 +116,14 @@ ncclResult_t initializeRegistry(
         *binding.policy, binding.key.variant, context));
   }
 
+  // Deviation from 2.27: only RS/AR register compressor models with the
+  // autotuner. Our AG deploy path selects the algorithm from the TOML and the
+  // autotune model for AG was never calibrated on this tree; registering it
+  // here would change AG selection vs. the frozen baseline. Revisit in M4
+  // together with the topology/autotune port.
   for (size_t role = 0; role < kTrainingRoleCount; ++role) {
     for (cocclOperation operation : {
-             cocclOperation::AllGather, cocclOperation::ReduceScatter,
-             cocclOperation::AllReduce}) {
+             cocclOperation::ReduceScatter, cocclOperation::AllReduce}) {
       CompressorPolicy* previous = nullptr;
       for (cocclCompressionScope scope : {
                cocclCompressionScope::Default,

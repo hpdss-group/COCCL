@@ -17,18 +17,20 @@ int collectiveFunction(cocclAutotuneTopologyOperation operation) {
 bool collectiveCandidateAvailable(
     ncclComm_t comm, int function, int algorithm, int protocol) {
   if (comm->bandwidths[function][algorithm][protocol] <= 0.0f) return false;
-  if (algorithm != NCCL_ALGO_RING && algorithm != NCCL_ALGO_PAT &&
-      algorithm != NCCL_ALGO_NVLS &&
+  // Deviation from 2.27: NCCL_ALGO_PAT does not exist in RCCL 2.22.3.
+  if (algorithm != NCCL_ALGO_RING && algorithm != NCCL_ALGO_NVLS &&
       algorithm != NCCL_ALGO_COLLNET_DIRECT) {
     return false;
   }
-  if ((algorithm == NCCL_ALGO_PAT || algorithm == NCCL_ALGO_NVLS ||
+  if ((algorithm == NCCL_ALGO_NVLS ||
        algorithm == NCCL_ALGO_COLLNET_DIRECT) &&
       protocol != NCCL_PROTO_SIMPLE) {
     return false;
   }
+  // Deviation from 2.27: RCCL 2.22.3 exposes collnet readiness as
+  // comm->collNetSupport instead of comm->config.collnetEnable.
   if (algorithm == NCCL_ALGO_COLLNET_DIRECT) {
-    if (comm->config.collnetEnable != 1 ||
+    if (comm->collNetSupport <= 0 ||
         comm->maxLocalRanks > NCCL_MAX_DIRECT_ARITY + 1) {
       return false;
     }
@@ -41,7 +43,7 @@ bool collectiveCandidateAvailable(
     if (!comm->nvlsSupport || comm->localRanks > NCCL_MAX_NVLS_ARITY) {
       return false;
     }
-    if (comm->nNodes > 1 && comm->config.collnetEnable != 1) return false;
+    if (comm->nNodes > 1 && comm->collNetSupport <= 0) return false;
   }
   return true;
 }

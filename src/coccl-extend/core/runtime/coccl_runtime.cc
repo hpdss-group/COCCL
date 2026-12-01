@@ -196,7 +196,14 @@ ncclResult_t cocclEnqueueCheck(const cocclInfo* info, bool* isEnqueued) {
   if (info == nullptr) return ncclInvalidArgument;
 
   if (!cocclCompressionEnabled()) return ncclSuccess;
-  if (callerGuardActive) return ncclSuccess;
+  if (callerGuardActive) {
+    // The backend seam re-enters the public nccl* API from inside our own
+    // execution/replay paths. That inner call must fall through to the native
+    // collective instead of being intercepted a second time; count the hits so
+    // a test can assert the guard is actually exercised (M1 acceptance).
+    INFO(COCCL_RUNTIME, "COCCL guard: backend call bypassed");
+    return ncclSuccess;
+  }
   if (info->comm == nullptr) return ncclSuccess;
 
   cocclTrainingAssistObserve(info);

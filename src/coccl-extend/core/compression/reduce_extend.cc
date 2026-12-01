@@ -1,6 +1,7 @@
 
 #include "core/compression/reduce_extend.h"
 #include "info.h"
+#include "bitops.h"
 
 extern "C"{
 

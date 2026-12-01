@@ -2,9 +2,10 @@
 #include "compressor_plugin/coccl_compressor_plugin.h"
 
 #include <climits>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "hip_bf16_compat.h"
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include "cuda_rt_compat.h"
 #include <stdint.h>
 #include <type_traits>
 #include <vector>
@@ -40,19 +41,14 @@ struct Sdp4BitState {
 };
 
 Sdp4BitSlotState& nextSlot(Sdp4BitState* state, int pipelineSize,
-                           bool compress, const coccl::Context& context,
-                           size_t* slotIndex) {
-  if (context.pipelineSlices() != 0) {
-    pipelineSize = (int)context.pipelineSlices();
-  }
+                           bool compress, size_t* slotIndex) {
   if (state->slots.size() != (size_t)pipelineSize) {
     state->slots.assign((size_t)pipelineSize, Sdp4BitSlotState{});
     state->nextCompress = 0;
     state->nextDecompress = 0;
   }
   size_t& next = compress ? state->nextCompress : state->nextDecompress;
-  *slotIndex = context.pipelineSlices() != 0
-      ? context.pipelineSlice() : next++ % state->slots.size();
+  *slotIndex = next++ % state->slots.size();
   return state->slots[*slotIndex];
 }
 
@@ -138,8 +134,7 @@ struct Sdp4BitDrcLayout {
 };
 
 template <typename Shape>
-bool drcLayout(const Shape& input, const Sdp4BitConfig& inputConfig,
-               const Sdp4BitConfig& outputConfig,
+bool drcLayout(const Shape& input, const Sdp4BitConfig& config,
                size_t reduceChunks, ncclDataType_t originalDatatype,
                size_t originalElements, Sdp4BitDrcLayout* layout) {
   if (layout == nullptr || reduceChunks == 0 || input.chunks() == 0 ||
@@ -153,10 +148,10 @@ bool drcLayout(const Shape& input, const Sdp4BitConfig& inputConfig,
     return false;
   }
 
-  const int inputGroupCount = inputConfig.kernelGroupCount();
-  const int outputGroupCount = outputConfig.kernelGroupCount();
-  const int inputBits = inputConfig.quantBits;
-  const int outputBits = outputConfig.quantBits;
+  const int inputGroupCount = config.kernelGroupCount(false);
+  const int outputGroupCount = config.kernelGroupCount(false);
+  const int inputBits = config.quantBits;
+  const int outputBits = config.quantBits;
   if (inputGroupCount <= 0 || outputGroupCount <= 0 ||
       !validQuantBits(inputBits, false) ||
       !validQuantBits(outputBits, false)) {
@@ -164,7 +159,7 @@ bool drcLayout(const Shape& input, const Sdp4BitConfig& inputConfig,
   }
   Sdp4BitEncodedLayout outputLayout;
   if (!encodedLayout(originalElements, outputChunks, originalDatatype,
-                     outputGroupCount, outputBits, outputConfig.quantType,
+                     outputGroupCount, outputBits, config.quantType,
                      &outputLayout)) {
     return false;
   }
@@ -231,7 +226,6 @@ void launchDequant(T* output, const coccl::Input& input,
 
 struct Sdp4BitCompressor {
   using Config = Sdp4BitConfig;
-  static constexpr bool kPipelineState = true;
 
   static coccl::Status configure(coccl::ConfigReader& reader, Config& config,
                                  const coccl::ConfigContext&) {
@@ -246,8 +240,15 @@ struct Sdp4BitCompressor {
             .get("subAdd", config.subAdd)
             .finish();
     if (result != ncclSuccess) return result;
-    return validPacking(config.kernelGroupCount(), config.quantBits) &&
-                   !(config.subAdd && config.hadamard)
+    // The fixed 32-point Hadamard transform is applied per 32-element block,
+    // and a block must never straddle two quantization groups (each group has
+    // its own scale).  Require the kernel (possibly capped) group size to be a
+    // whole number of transform blocks.
+    const int kernelGroupCount = config.kernelGroupCount();
+    const bool hadamardAligned =
+        !config.hadamard || kernelGroupCount % 32 == 0;
+    return validPacking(kernelGroupCount, config.quantBits) &&
+                   !(config.subAdd && config.hadamard) && hadamardAligned
         ? ncclSuccess
         : ncclInvalidArgument;
   }
@@ -269,12 +270,13 @@ struct Sdp4BitCompressor {
         cocclCompressorOperationDecompressReduceCompress) {
       return ncclInvalidUsage;
     }
-    if (config.quantType != quantize::Type::Symmetric) {
+    if (config.hadamard ||
+        config.quantType != quantize::Type::Symmetric) {
       return ncclInvalidArgument;
     }
     Sdp4BitEncodedLayout layout;
     if (!encodedLayout(input.elements(), input.chunks(), input.datatype(),
-                       config.kernelGroupCount(), config.quantBits,
+                       config.kernelGroupCount(false), config.quantBits,
                        config.quantType, &layout)) {
       return ncclInvalidArgument;
     }
@@ -297,7 +299,7 @@ struct Sdp4BitCompressor {
       coccl::Status result = context.instance(&state);
       if (result != ncclSuccess) return result;
       size_t slotIndex = 0;
-      slot = &nextSlot(state, config.pipelineSize, true, context, &slotIndex);
+      slot = &nextSlot(state, config.pipelineSize, true, &slotIndex);
       if (slot->datatype != input.datatype() ||
           slot->elementsPerChunk != input.elementsPerChunk()) {
         slot->datatype = input.datatype();
@@ -328,7 +330,7 @@ struct Sdp4BitCompressor {
         launch_fused_sub_quant_cuda(
             output.dataAs<int8_t>(),
             static_cast<const T*>(slot->shardParams) +
-                context.localChunkIndex() * input.elementsPerChunk(),
+                context.rank() * input.elementsPerChunk(),
             typedInput, config.quantBits, config.quantType,
             config.kernelGroupCount(),
             (int64_t)input.elementsPerChunk(), 1, 0,
@@ -373,7 +375,7 @@ struct Sdp4BitCompressor {
       if (result != ncclSuccess) return result;
       size_t slotIndex = 0;
       Sdp4BitSlotState& slot =
-          nextSlot(state, config.pipelineSize, false, context, &slotIndex);
+          nextSlot(state, config.pipelineSize, false, &slotIndex);
       size_t requiredBytes = 0;
       const size_t datatypeBytes = coccl::dataTypeSize(output.datatype());
       if (datatypeBytes == 0 ||
@@ -497,30 +499,22 @@ struct Sdp4BitCompressor {
   static coccl::Status decompressReduceCompress(
       const coccl::Input& input, coccl::Output& output,
       coccl::Context& context) {
-    const Config& inputConfig = context.inputConfig<Config>();
-    const Config& outputConfig = context.config<Config>();
+    const Config& config = context.config<Config>();
     const size_t reduceChunks = context.reduceChunks();
     size_t paramsBytes = 0;
-    if (inputConfig.quantType != quantize::Type::Symmetric ||
-        outputConfig.quantType != quantize::Type::Symmetric ||
-        inputConfig.hadamard != outputConfig.hadamard ||
-        (inputConfig.hadamard &&
-         inputConfig.kernelGroupCount() !=
-             outputConfig.kernelGroupCount())) {
-      return ncclInvalidUsage;
-    }
     if (reduceChunks == 0 || input.chunks() % reduceChunks != 0 ||
         input.elements() % reduceChunks != 0 || reduceChunks > INT_MAX ||
-        !parameterBytes(context.originalDatatype(),
-                        outputConfig.quantType,
+        config.hadamard ||
+        config.quantType != quantize::Type::Symmetric ||
+        !parameterBytes(context.originalDatatype(), config.quantType,
                         &paramsBytes)) {
       return ncclInvalidArgument;
     }
 
-    const int inQuantBits = inputConfig.quantBits;
-    const int outQuantBits = outputConfig.quantBits;
+    const int inQuantBits = config.quantBits;
+    const int outQuantBits = config.quantBits;
     Sdp4BitDrcLayout layout;
-    if (!drcLayout(input, inputConfig, outputConfig, reduceChunks,
+    if (!drcLayout(input, config, reduceChunks,
                    context.originalDatatype(), context.originalElements(),
                    &layout) ||
         layout.inputGroups > INT_MAX || layout.outputGroups > INT_MAX ||
@@ -532,12 +526,9 @@ struct Sdp4BitCompressor {
     }
     if (layout.outputBytes > output.capacityBytes()) return ncclInvalidUsage;
 
-    // Hadamard is linear, so DRC can reduce and requantize transformed values
-    // directly; the final DecompressReduce applies the inverse transform.
     launch_dequant_reduce_quant(
         output.dataAs<int8_t>(), nullptr, input.dataAs<int8_t>(), nullptr,
-        (int)reduceChunks, inQuantBits, outQuantBits,
-        outputConfig.quantType,
+        (int)reduceChunks, inQuantBits, outQuantBits, config.quantType,
         (int)layout.outputGroups, (int)layout.outputGroupDataBytes,
         (int)layout.inputGroups, (int)layout.inputGroupDataBytes,
         (int64_t)layout.inputTensorDataBytes,

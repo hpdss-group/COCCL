@@ -10,10 +10,15 @@
 struct cocclBufferHandle {
   void* ptr = nullptr;
   size_t bytes = 0;
+  ncclComm_t ownerComm = nullptr;
   void* block = nullptr;
   void* slice = nullptr;
 };
 
+// Registration strength a pipeline stage asks for. COCCL 2.27 requests
+// Symmetric (ncclCommWindowRegister) for eligible single-node unframed
+// AllGather/ReduceScatter stages; RCCL 2.22.3 has no window API, so the memory
+// layer downgrades it to ncclCommRegister.
 enum class cocclBufferRegistrationKind {
   Ordinary,
   Symmetric,
@@ -38,5 +43,8 @@ ncclResult_t cocclRegisterBufferForComm(cocclBufferHandle* buffer,
                                         cocclBufferRegistrationKind registration);
 ncclResult_t cocclReleaseBuffer(cocclBufferHandle* buffer,
                                 cudaStream_t stream);
+// Completion-aware VMM reclaim for one communicator's pool: unmap physical
+// memory of fully free slices back to the driver. No-op for legacy pools.
+ncclResult_t cocclBufferTrim(ncclComm_t comm);
 
 #endif

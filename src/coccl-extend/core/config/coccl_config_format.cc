@@ -6,6 +6,16 @@ const char* runtimeModeName(cocclRuntimeMode mode) {
   return mode == cocclRuntimeMode::Training ? "training" : "normal";
 }
 
+const char* bufferBackendName(cocclBufferBackend backend) {
+  switch (backend) {
+    case cocclBufferBackend::Legacy: return "legacy";
+    case cocclBufferBackend::Vmm: return "vmm";
+    case cocclBufferBackend::Auto: return "auto";
+    case cocclBufferBackend::Eager: return "eager";
+  }
+  return "legacy";
+}
+
 const char* dataParallelStrategyName(cocclDataParallelStrategy strategy) {
   switch (strategy) {
     case cocclDataParallelStrategy::Ddp: return "ddp";
@@ -144,12 +154,22 @@ std::vector<std::string> cocclFormatEffectiveConfig(
                   (config.pipeline.autoDepth
                        ? quote("auto")
                        : std::to_string(config.pipeline.depth)));
+  lines.push_back("pipeline.batch_enabled = " +
+                  std::string(config.pipeline.batchEnabled ? "true" : "false"));
+  lines.push_back("buffer.backend = " +
+                  quote(bufferBackendName(config.buffer.backend)));
   lines.push_back("buffer.pool_limit_bytes = " +
                   std::to_string(config.buffer.poolLimitBytes));
   lines.push_back("buffer.legacy_block_bytes = " +
                   std::to_string(config.buffer.legacyBlockBytes));
   lines.push_back("buffer.physical_chunk_bytes = " +
                   std::to_string(config.buffer.physicalChunkBytes));
+  lines.push_back("buffer.map_chunk_bytes = " +
+                  std::to_string(config.buffer.mapChunkBytes));
+  lines.push_back("buffer.retention_high_bytes = " +
+                  std::to_string(config.buffer.retentionHighBytes));
+  lines.push_back("buffer.retention_target_bytes = " +
+                  std::to_string(config.buffer.retentionTargetBytes));
   lines.push_back("autotune.enabled = " +
                   std::string(config.autotune.enabled ? "true" : "false"));
   lines.push_back("autotune.profile_min_bytes = " +

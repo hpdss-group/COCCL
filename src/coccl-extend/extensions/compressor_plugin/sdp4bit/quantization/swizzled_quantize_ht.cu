@@ -6,7 +6,7 @@
 #include "memory_access_utils.h"
 #include "quantization_utils.h"
 #include "reduction_utils.h"
-#include <curand_kernel.h>
+#include "cuda_rt_compat.h"
 #include "fast_hadamard_transform.h"
 #include "fast_hadamard_transform_common.h"
 
@@ -80,11 +80,12 @@ __global__ void swizzled_quant_kernel_ht(int8_t* quantized_data,
     for (int i = 0; i < totalChunks; i++) {
         __half2* iteration_buffer = local_buffer + i * quantize::h2_per_load;
         __half* iteration_cast = reinterpret_cast<__half*>(iteration_buffer);
-        if (i * stride + elem_offset_group < elems_per_group) {
-            hadamard_forward_scale_32(iteration_cast, kNElts);
-            hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
-            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
-        }
+        // Unconditional and block-uniform: the predicated load above already
+        // zero-filled lanes outside the group/chunk, and every lane of a
+        // 32-element Hadamard block must execute the same shuffles.
+        hadamard_forward_scale_32(iteration_cast, kNElts);
+        hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
+        hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
     }
 
 #pragma unroll
@@ -186,10 +187,9 @@ __global__ void swizzled_quant_kernel_ht(int8_t* quantized_data,
 #pragma unroll
     for (int i = 0; i < totalChunks; i++) {
         float* iteration_buffer = local_buffer + i * quantize::f_per_load;
-        if (i * stride + elem_offset_group < elems_per_group) {
-            hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_buffer);
-            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_buffer);
-        }
+        // Unconditional and block-uniform, see the fp16 kernel above.
+        hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_buffer);
+        hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_buffer);
     }
 
 #pragma unroll
@@ -292,10 +292,9 @@ __global__ void swizzled_quant_kernel_ht(int8_t* quantized_data,
     for (int i = 0; i < totalChunks; i++) {
         __nv_bfloat162* iteration_buffer = local_buffer + i * quantize::bf2_per_load;
         __nv_bfloat16* iteration_cast = reinterpret_cast<__nv_bfloat16*>(iteration_buffer);
-        if (i * stride + elem_offset_group < elems_per_group) {
-            hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
-            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
-        }
+        // Unconditional and block-uniform, see the fp16 kernel above.
+        hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
+        hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
     }
 
 #pragma unroll

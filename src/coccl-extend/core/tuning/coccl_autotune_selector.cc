@@ -10,6 +10,7 @@
 #include "debug.h"
 
 #include <limits>
+#include <stdlib.h>
 
 namespace {
 
@@ -20,9 +21,19 @@ bool uniformNodeRanks(ncclComm_t comm) {
   return comm->nRanks == comm->nNodes * comm->localRanks;
 }
 
+// Compatibility override for scripts written before AllGather was a registered
+// algorithm: COCCL_AG_TWOSHOT=1 is treated as an explicit request.
+bool allGatherTwoShotEnvRequested() {
+  const char* value = getenv("COCCL_AG_TWOSHOT");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 cocclAlgorithmKind configuredAlgorithm(cocclOperation operation) {
   const cocclAutotuneConfig& config = cocclGetConfig().autotune;
   if (operation == cocclOperation::AllGather) {
+    if (allGatherTwoShotEnvRequested()) {
+      return cocclAlgorithmAllGatherTwoShot;
+    }
     switch (config.allGatherAlgorithm) {
       case cocclAllGatherAlgorithmPolicy::Auto:
         return cocclAlgorithmNone;

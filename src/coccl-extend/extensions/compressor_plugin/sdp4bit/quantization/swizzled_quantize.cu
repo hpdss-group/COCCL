@@ -6,7 +6,7 @@
 #include "memory_access_utils.h"
 #include "quantization_utils.h"
 #include "reduction_utils.h"
-#include <curand_kernel.h>
+#include "cuda_rt_compat.h"
 
 using rop = reduce::ROpType;
 

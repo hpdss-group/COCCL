@@ -1,0 +1,42 @@
+# COCCL P0 configuration (ROCm / RCCL branch).
+#
+# P0 goals:
+#   * legacy (ncclMemAlloc + ncclCommRegister) buffer backend only;
+#   * compression path enabled with the "raw" pass-through compressor, so the
+#     scheduling/buffer/pipeline code is exercised bit-exactly;
+#   * autotune disabled and algorithms pinned (no profiling, no cost model);
+#   * pipeline depth fixed at 1 (no overlap).
+#
+# Rollback: run with COCCL_ENABLE=0 to bypass the COCCL layer entirely.
+
+[runtime]
+mode = "normal"
+compression_threshold_bytes = 0
+
+[autotune]
+enabled = false
+all_gather_algorithm = "oneshot"
+all_reduce_algorithm = "oneshot"
+reduce_scatter_algorithm = "oneshot"
+
+[pipeline]
+depth = 1
+
+[compressor_plugins]
+compressors = ["raw"]
+library_path = "/root/rcoccl-commTest-2.22.3/build-dtk2604/coccl_plugins"
+
+[normal.all_reduce.default]
+compressor = "raw"
+
+[normal.reduce_scatter.default]
+compressor = "raw"
+
+[normal.all_gather.default]
+compressor = "raw"
+
+[normal.all_to_all.default]
+compressor = "raw"
+
+[normal.sendrecv.default]
+compressor = "raw"

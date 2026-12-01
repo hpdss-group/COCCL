@@ -8,8 +8,17 @@
 
 namespace cg = cooperative_groups;
 
+// HIP assumes a 256-thread block unless told otherwise, but launch_dequantize_kernel
+// below always launches `threads` == 512. clang rejects a dependent
+// __launch_bounds__(threads), so spell the value out (HIP only).
+#ifdef __HIP_PLATFORM_AMD__
+#define COCCL_DEQUANT_LAUNCH_BOUNDS __launch_bounds__(512)
+#else
+#define COCCL_DEQUANT_LAUNCH_BOUNDS
+#endif
+
 template <typename T, int numBits, dequantize::Type qType, int unroll, int threads>
-__global__ void dequantize_kernel(T* __restrict__ dequant_data,
+__global__ void COCCL_DEQUANT_LAUNCH_BOUNDS dequantize_kernel(T* __restrict__ dequant_data,
                                   const int8_t* __restrict__ q_data,
                                   const float* __restrict__ q_params,
                                   int elems_per_group,

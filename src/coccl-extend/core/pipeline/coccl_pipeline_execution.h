@@ -69,8 +69,12 @@ inline cocclPipelineStageContext stageContextForSlice(
   stageContext.rawSliceBytes = context.slices[slice].bytes;
   int localChunkIndex = context.spec->ownerComm->rank;
   if (stageContext.outputLayout == cocclPipelineOutputHierarchicalAllGather) {
-    localChunkIndex = (localChunkIndex % stageContext.ranksPerNode) *
-        stageContext.nNodes + localChunkIndex / stageContext.ranksPerNode;
+    if (stageContext.inputChunkPosition != nullptr) {
+      localChunkIndex = stageContext.inputChunkPosition[localChunkIndex];
+    } else {
+      localChunkIndex = (localChunkIndex % stageContext.ranksPerNode) *
+          stageContext.nNodes + localChunkIndex / stageContext.ranksPerNode;
+    }
   }
   stageContext.compressorScope = {
       context.spec->ownerComm,
@@ -102,14 +106,22 @@ inline cocclPipelineStageOutput stageOutput(const cocclPipelineContext& context,
   if (tempIndex >= 0) {
     void* payload = tempPtr(context, workspace, slice, tempIndex);
     const cocclPipelineTempPlan& temp = context.plan.temps[tempIndex];
+    cocclCompressorFrameMetadata* metadata = nullptr;
+    if (temp.frameMetadataBytes != 0) {
+      if (temp.frameMetadataSliceOffset != SIZE_MAX) {
+        metadata = reinterpret_cast<cocclCompressorFrameMetadata*>(
+            static_cast<char*>(workspace.registeredBase) +
+            (size_t)slice * context.plan.registeredSliceBytes +
+            temp.frameMetadataSliceOffset);
+      } else {
+        metadata = reinterpret_cast<cocclCompressorFrameMetadata*>(
+            static_cast<char*>(payload) + temp.frameMetadataOffset);
+      }
+    }
     return {
         payload,
         context.sliceStageOutputBytes[slice][stage],
-        temp.frameMetadataBytes == 0
-            ? nullptr
-            : reinterpret_cast<cocclCompressorFrameMetadata*>(
-                  static_cast<char*>(payload) +
-                  temp.frameMetadataOffset),
+        metadata,
         context.sliceStageFrameStrideBytes[slice][stage]};
   }
   return {static_cast<char*>(context.spec->output) +

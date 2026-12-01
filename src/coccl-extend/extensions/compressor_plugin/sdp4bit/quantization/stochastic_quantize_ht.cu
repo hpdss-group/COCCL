@@ -46,7 +46,6 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
     const int64_t chunk_offset = padding_offset / elems_per_chunk_padding;
     const int64_t elem_offset_chunk = padding_offset % elems_per_chunk_padding;
     const int64_t base_offset = chunk_offset * elems_per_chunk + elem_offset_chunk;
-    const int64_t group_offset_chunk = elem_offset_chunk - elem_offset_group;
 
     const int stride = tb.size() * quantize::h_per_load;
 
@@ -88,16 +87,15 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
         __half2* iteration_buffer = local_buffer + i * internal_unroll * quantize::h2_per_load;
         __half* iteration_cast = reinterpret_cast<__half*>(iteration_buffer);
         for (int j = 0; j < internal_unroll; j++) {
-            const int iteration = i * internal_unroll + j;
-            const int64_t iteration_offset =
-                static_cast<int64_t>(iteration) * stride;
-            if (iteration_offset < elems_per_group &&
-                group_offset_chunk + iteration_offset < elems_per_chunk) {
-                __half* transform = iteration_cast + j * quantize::h_per_load;
-                hadamard_forward_scale_32(transform, kNElts);
-                hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
-                hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
-            }
+            // Every lane of a 32-element Hadamard block must execute the same
+            // __shfl_xor_sync sequence.  Lanes past the end of a chunk (or a
+            // group) were zero-filled by load_chunk_values above, so they can
+            // take part in the transform unconditionally: their contribution
+            // to the block is zero, exactly as on the CUDA build.
+            __half* transform = iteration_cast + j * quantize::h_per_load;
+            hadamard_forward_scale_32(transform, kNElts);
+            hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
+            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
         }
     }
     /**** Hadamard Transform Finished ****/
@@ -139,7 +137,6 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
     const int64_t chunk_offset = padding_offset / elems_per_chunk_padding;
     const int64_t elem_offset_chunk = padding_offset % elems_per_chunk_padding;
     const int64_t base_offset = chunk_offset * elems_per_chunk + elem_offset_chunk;
-    const int64_t group_offset_chunk = elem_offset_chunk - elem_offset_group;
     
     const int stride = tb.size() * quantize::bf_per_load;
 
@@ -180,16 +177,14 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
         __nv_bfloat162* iteration_buffer = local_buffer + i * internal_unroll * quantize::h2_per_load;
         __nv_bfloat16* iteration_cast = reinterpret_cast<__nv_bfloat16*>(iteration_buffer);
         for (int j = 0; j < internal_unroll; j++) {
-            const int iteration = i * internal_unroll + j;
-            const int64_t iteration_offset =
-                static_cast<int64_t>(iteration) * stride;
-            if (iteration_offset < elems_per_group &&
-                group_offset_chunk + iteration_offset < elems_per_chunk) {
-                __nv_bfloat16* transform =
-                    iteration_cast + j * quantize::bf_per_load;
-                hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
-                hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
-            }
+            // Same as the fp16 kernel: unconditional, block-uniform transform.
+            // The "+ j" offset was missing here and in the fp32 kernel; it is
+            // only exercised when internal_unroll > 1, which the HT schedule
+            // never selects today, but keeping the three kernels identical
+            // avoids a latent layout bug.
+            __nv_bfloat16* transform = iteration_cast + j * quantize::h_per_load;
+            hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
+            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
         }
     }
     /**** Hadamard Transform Finished ****/
@@ -230,7 +225,6 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
     const int64_t chunk_offset = padding_offset / elems_per_chunk_padding;
     const int64_t elem_offset_chunk = padding_offset % elems_per_chunk_padding;
     const int64_t base_offset = chunk_offset * elems_per_chunk + elem_offset_chunk;
-    const int64_t group_offset_chunk = elem_offset_chunk - elem_offset_group;
 
     const int stride = tb.size() * quantize::f_per_load;
 
@@ -270,16 +264,10 @@ __global__ void cached_quantization_ht(int8_t* __restrict__ output_data,
     for (int i = 0; i < UNROLL; i++) {
         float* iteration_buffer = local_buffer + i * internal_unroll * quantize::f_per_load;
         for (int j = 0; j < internal_unroll; j++) {
-            const int iteration = i * internal_unroll + j;
-            const int64_t iteration_offset =
-                static_cast<int64_t>(iteration) * stride;
-            if (iteration_offset < elems_per_group &&
-                group_offset_chunk + iteration_offset < elems_per_chunk) {
-                float* transform =
-                    iteration_buffer + j * quantize::f_per_load;
-                hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
-                hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
-            }
+            // Same as the fp16 kernel: unconditional, block-uniform transform.
+            float* transform = iteration_buffer + j * quantize::f_per_load;
+            hadamard_mult_thread_quant<kLogNElts, kNChunks>(transform);
+            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(transform);
         }
     }
     /**** Hadamard Transform Finished ****/

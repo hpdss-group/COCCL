@@ -4,7 +4,9 @@
 
 #include <cstdint>
 
-#if CUDART_VERSION < 12040
+// The layout kernels only use plain kernel launch + cudaGetLastError, so the
+// original CUDA 12.4 floor is unnecessary on HIP.
+#if !defined(__HIP_PLATFORM_AMD__) && CUDART_VERSION < 12040
 #error "COCCL pipeline layout kernels require CUDA Toolkit 12.4 or newer"
 #endif
 
@@ -68,14 +70,17 @@ template <typename CopyType, bool Swizzle>
 __global__ __launch_bounds__(kLayoutThreads) void packSliceKernel(
     const unsigned char* __restrict__ source, size_t sourcePitchBytes,
     unsigned char* __restrict__ destination, size_t sliceBytes,
-    size_t chunkCount, int nNodes, int ranksPerNode) {
+    size_t chunkCount, int nNodes, int ranksPerNode,
+    const int* __restrict__ chunkPosition) {
   const size_t elementsPerChunk = sliceBytes / sizeof(CopyType);
   for (size_t sourceChunk = blockIdx.y; sourceChunk < chunkCount;
        sourceChunk += gridDim.y) {
-    const size_t destinationChunk = Swizzle
-        ? (sourceChunk % (size_t)ranksPerNode) * (size_t)nNodes +
-              sourceChunk / (size_t)ranksPerNode
-        : sourceChunk;
+    const size_t destinationChunk = chunkPosition != nullptr
+        ? (size_t)chunkPosition[sourceChunk]
+        : (Swizzle
+              ? (sourceChunk % (size_t)ranksPerNode) * (size_t)nNodes +
+                    sourceChunk / (size_t)ranksPerNode
+              : sourceChunk);
     const CopyType* __restrict__ sourceRow =
         reinterpret_cast<const CopyType*>(
             source + sourceChunk * sourcePitchBytes);
@@ -89,14 +94,17 @@ template <typename CopyType, bool HierarchicalAllGather>
 __global__ __launch_bounds__(kLayoutThreads) void unpackSliceKernel(
     const unsigned char* __restrict__ source,
     unsigned char* __restrict__ destination, size_t destinationPitchBytes,
-    size_t sliceBytes, size_t chunkCount, int nNodes, int ranksPerNode) {
+    size_t sliceBytes, size_t chunkCount, int nNodes, int ranksPerNode,
+    const int* __restrict__ chunkOwner) {
   const size_t elementsPerChunk = sliceBytes / sizeof(CopyType);
   for (size_t sourceChunk = blockIdx.y; sourceChunk < chunkCount;
        sourceChunk += gridDim.y) {
-    const size_t destinationChunk = HierarchicalAllGather
-        ? (sourceChunk % (size_t)nNodes) * (size_t)ranksPerNode +
-              sourceChunk / (size_t)nNodes
-        : sourceChunk;
+    const size_t destinationChunk = chunkOwner != nullptr
+        ? (size_t)chunkOwner[sourceChunk]
+        : (HierarchicalAllGather
+              ? (sourceChunk % (size_t)nNodes) * (size_t)ranksPerNode +
+                    sourceChunk / (size_t)nNodes
+              : sourceChunk);
     const CopyType* __restrict__ sourceRow = reinterpret_cast<const CopyType*>(
         source + sourceChunk * sliceBytes);
     CopyType* __restrict__ destinationRow = reinterpret_cast<CopyType*>(
@@ -129,13 +137,14 @@ template <typename CopyType, bool Swizzle>
 ncclResult_t launchPackTyped(const void* source, size_t sourcePitchBytes,
                              void* destination, size_t sliceBytes,
                              size_t chunkCount, int nNodes,
-                             int ranksPerNode, cudaStream_t stream) {
+                             int ranksPerNode, const int* chunkPosition,
+                             cudaStream_t stream) {
   packSliceKernel<CopyType, Swizzle>
       <<<layoutGrid<CopyType>(sliceBytes, chunkCount), kLayoutThreads, 0,
          stream>>>(
       static_cast<const unsigned char*>(source), sourcePitchBytes,
       static_cast<unsigned char*>(destination), sliceBytes, chunkCount,
-      nNodes, ranksPerNode);
+      nNodes, ranksPerNode, chunkPosition);
   return cudaGetLastError() == cudaSuccess ? ncclSuccess
                                            : ncclUnhandledCudaError;
 }
@@ -148,29 +157,29 @@ template <bool Swizzle>
 ncclResult_t dispatchPack(const void* source, size_t sourcePitchBytes,
                           void* destination, size_t sliceBytes,
                           size_t chunkCount, int nNodes, int ranksPerNode,
-                          cudaStream_t stream) {
+                          const int* chunkPosition, cudaStream_t stream) {
   switch (layoutVectorBytes(source, sourcePitchBytes, destination, sliceBytes,
                             sliceBytes)) {
     case 16:
       return launchPackTyped<uint4, Swizzle>(
           source, sourcePitchBytes, destination, sliceBytes, chunkCount,
-          nNodes, ranksPerNode, stream);
+          nNodes, ranksPerNode, chunkPosition, stream);
     case 8:
       return launchPackTyped<unsigned long long, Swizzle>(
           source, sourcePitchBytes, destination, sliceBytes, chunkCount,
-          nNodes, ranksPerNode, stream);
+          nNodes, ranksPerNode, chunkPosition, stream);
     case 4:
       return launchPackTyped<unsigned int, Swizzle>(
           source, sourcePitchBytes, destination, sliceBytes, chunkCount,
-          nNodes, ranksPerNode, stream);
+          nNodes, ranksPerNode, chunkPosition, stream);
     case 2:
       return launchPackTyped<unsigned short, Swizzle>(
           source, sourcePitchBytes, destination, sliceBytes, chunkCount,
-          nNodes, ranksPerNode, stream);
+          nNodes, ranksPerNode, chunkPosition, stream);
     default:
       return launchPackTyped<unsigned char, Swizzle>(
           source, sourcePitchBytes, destination, sliceBytes, chunkCount,
-          nNodes, ranksPerNode, stream);
+          nNodes, ranksPerNode, chunkPosition, stream);
   }
 }
 
@@ -179,13 +188,13 @@ ncclResult_t launchUnpackTyped(const void* source, void* destination,
                                size_t destinationPitchBytes,
                                size_t sliceBytes, size_t chunkCount,
                                int nNodes, int ranksPerNode,
-                               cudaStream_t stream) {
+                               const int* chunkOwner, cudaStream_t stream) {
   unpackSliceKernel<CopyType, HierarchicalAllGather>
       <<<layoutGrid<CopyType>(sliceBytes, chunkCount),
          kLayoutThreads, 0, stream>>>(
       static_cast<const unsigned char*>(source),
       static_cast<unsigned char*>(destination), destinationPitchBytes,
-      sliceBytes, chunkCount, nNodes, ranksPerNode);
+      sliceBytes, chunkCount, nNodes, ranksPerNode, chunkOwner);
   return cudaGetLastError() == cudaSuccess ? ncclSuccess
                                            : ncclUnhandledCudaError;
 }
@@ -195,29 +204,29 @@ ncclResult_t dispatchUnpack(const void* source, void* destination,
                             size_t destinationPitchBytes,
                             size_t sliceBytes, size_t chunkCount,
                             int nNodes, int ranksPerNode,
-                            cudaStream_t stream) {
+                            const int* chunkOwner, cudaStream_t stream) {
   switch (layoutVectorBytes(source, sliceBytes, destination,
                             destinationPitchBytes, sliceBytes)) {
     case 16:
       return launchUnpackTyped<uint4, HierarchicalAllGather>(
           source, destination, destinationPitchBytes, sliceBytes,
-          chunkCount, nNodes, ranksPerNode, stream);
+          chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
     case 8:
       return launchUnpackTyped<unsigned long long, HierarchicalAllGather>(
           source, destination, destinationPitchBytes, sliceBytes,
-          chunkCount, nNodes, ranksPerNode, stream);
+          chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
     case 4:
       return launchUnpackTyped<unsigned int, HierarchicalAllGather>(
           source, destination, destinationPitchBytes, sliceBytes,
-          chunkCount, nNodes, ranksPerNode, stream);
+          chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
     case 2:
       return launchUnpackTyped<unsigned short, HierarchicalAllGather>(
           source, destination, destinationPitchBytes, sliceBytes,
-          chunkCount, nNodes, ranksPerNode, stream);
+          chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
     default:
       return launchUnpackTyped<unsigned char, HierarchicalAllGather>(
           source, destination, destinationPitchBytes, sliceBytes,
-          chunkCount, nNodes, ranksPerNode, stream);
+          chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
   }
 }
 
@@ -241,6 +250,7 @@ ncclResult_t cocclLaunchPackSlice(const void* source,
                                   size_t sliceBytes, size_t chunkCount,
                                   cocclPipelineInputLayout inputLayout,
                                   int nNodes, int ranksPerNode,
+                                  const int* chunkPosition,
                                   cudaStream_t stream) {
   if (source == nullptr || destination == nullptr || sliceBytes == 0 ||
       chunkCount == 0 || sourcePitchBytes < sliceBytes) {
@@ -259,9 +269,11 @@ ncclResult_t cocclLaunchPackSlice(const void* source,
   }
   return inputLayout == cocclPipelineInputHierarchicalSwizzle
       ? dispatchPack<true>(source, sourcePitchBytes, destination, sliceBytes,
-                           chunkCount, nNodes, ranksPerNode, stream)
+                           chunkCount, nNodes, ranksPerNode, chunkPosition,
+                           stream)
       : dispatchPack<false>(source, sourcePitchBytes, destination, sliceBytes,
-                            chunkCount, nNodes, ranksPerNode, stream);
+                            chunkCount, nNodes, ranksPerNode, chunkPosition,
+                            stream);
 }
 
 ncclResult_t cocclLaunchUnpackSlice(const void* source, void* destination,
@@ -269,6 +281,7 @@ ncclResult_t cocclLaunchUnpackSlice(const void* source, void* destination,
                                     size_t sliceBytes, size_t chunkCount,
                                     cocclPipelineOutputLayout outputLayout,
                                     int nNodes, int ranksPerNode,
+                                    const int* chunkOwner,
                                     cudaStream_t stream) {
   if (source == nullptr || destination == nullptr || sliceBytes == 0 ||
       chunkCount == 0 || destinationPitchBytes < sliceBytes) {
@@ -288,8 +301,8 @@ ncclResult_t cocclLaunchUnpackSlice(const void* source, void* destination,
   return outputLayout == cocclPipelineOutputHierarchicalAllGather
       ? dispatchUnpack<true>(
             source, destination, destinationPitchBytes, sliceBytes,
-            chunkCount, nNodes, ranksPerNode, stream)
+            chunkCount, nNodes, ranksPerNode, chunkOwner, stream)
       : dispatchUnpack<false>(
             source, destination, destinationPitchBytes, sliceBytes,
-            chunkCount, nNodes, ranksPerNode, stream);
+            chunkCount, nNodes, ranksPerNode, chunkOwner, stream);
 }

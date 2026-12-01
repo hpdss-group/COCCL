@@ -6,8 +6,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "core/memory/coccl_buffer_management.h"
+
 struct cocclPipelineStage;
-enum class cocclBufferRegistrationKind;
 
 // Only the controls used by COCCL's internal stages, not the public NCCL config.
 struct cocclCollectiveConfig {

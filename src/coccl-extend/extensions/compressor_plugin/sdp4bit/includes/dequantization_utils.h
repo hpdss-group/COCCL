@@ -128,7 +128,18 @@ DS_D_INLINE void _to_global(T* global_output,
 
     const int params_size = (sizeof(T) < 4) ? 2 * sizeof(float) : (qType == Type::Asymmetric ? 2 : 1) * sizeof(float);
 
-    const int64_t quan_offset_base = ((load_block_offset + load_thread_offset) * (8 / numBits) / elems_per_group + 1) * params_size;
+    // ROCm/DCU port: keep the absolute element position of this thread's first
+    // load. The upstream code approximated the number of complete groups crossed
+    // by iteration `i` as `(i * step) / elems_per_group`, which is only equal to
+    // floor((base + i * step) / elems_per_group) - floor(base / elems_per_group)
+    // when `elems_per_group` divides the per-iteration element stride (2048 for
+    // fp32 data). For any other group size the inline parameter blocks are
+    // skipped by the wrong amount, shifting every subsequent q-byte read by one
+    // 4-byte parameter and decoding garbage (~0.2 -> ~0.7 RMAE).
+    const int64_t load_thread_elem =
+        (load_block_offset + load_thread_offset) * (8 / numBits);
+    const int64_t quan_offset_base =
+        (load_thread_elem / elems_per_group + 1) * params_size;
 
     // const int64_t quant_offset = (qType == Type::Asymmetric ? 2 : 1) * sizeof(float);
 
@@ -142,6 +153,72 @@ DS_D_INLINE void _to_global(T* global_output,
     int8_t local_load_buffer[load_granularity * unroll];
     T local_dequant_buffer[T_per_chunk * unroll];
     // const int64_t elems_per_chunk_padding = (elems_per_chunk + elems_per_group - 1) / elems_per_group * elems_per_group;
+
+    // ROCm/DCU port: division-free fast path.
+    //
+    // The loop below re-derives, for every iteration, the chunk this thread is in
+    // (`idx / elems_per_chunk_padding`, `idx % elems_per_chunk_padding`), the true
+    // element index, and the group of the iteration (`idx / elems_per_group`).
+    // That is three 64-bit divisions per iteration; HIP has no 64-bit integer
+    // divide, so each is a long VALU sequence. Measured on this device with an
+    // otherwise identical traffic-only kernel: 768 GB/s with this index math vs
+    // 872 GB/s without it (pattern S3 vs S1 in results/.lightop-kernel-agent).
+    //
+    // All of it collapses when the group padding is inert and one iteration
+    // advances a whole number of groups:
+    //   elem_true(i) == elem_id_base + i * store_step_stride
+    //   group(i)     == group0 + i * (store_step_stride / elems_per_group)
+    // so the unrolled loop needs pointer bumps only. The general path below is
+    // kept for every configuration that does not satisfy these invariants.
+    const int64_t step_elems = (int64_t)load_step_stride * (8 / numBits);
+    const bool div_free =
+        elems_per_chunk_padding == elems_per_chunk &&
+        (elems_per_chunk % elems_per_group) == 0 &&
+        (elems_per_chunk % T_per_chunk) == 0 &&
+        (store_step_stride % elems_per_group) == 0 &&
+        (step_elems % elems_per_group) == 0 &&
+        (total_elems % elems_per_chunk) == 0;
+
+    if (div_free) {
+        const int64_t group_bytes = params_size + elems_per_group / (8 / numBits);
+        const int64_t group_step = store_step_stride / elems_per_group;
+        const int64_t load_group_step = step_elems / elems_per_group;
+        const int64_t group0 = elem_id_base / elems_per_group;
+        const int64_t load_advance = load_step_stride + load_group_step * params_size;
+        const int8_t* q_ptr = load_base;
+        const int8_t* g_ptr = data + group0 * group_bytes;
+        int64_t elem = elem_id_base;
+
+#pragma unroll
+        for (int i = 0; i < unroll; i++) {
+            if (elem < total_elems) {
+                mem_access::load_global<load_granularity>(
+                    local_load_buffer + i * load_granularity, q_ptr);
+            }
+            q_ptr += load_advance;
+            g_ptr += group_step * group_bytes;
+            elem += store_step_stride;
+        }
+
+        q_ptr = load_base;
+        g_ptr = data + group0 * group_bytes;
+        elem = elem_id_base;
+#pragma unroll
+        for (int i = 0; i < unroll; i++) {
+            if (elem < total_elems) {
+                Params<qType, numBits> q_params((float*)g_ptr, 0);
+                chunk<T, numBits, qType>(local_dequant_buffer + i * T_per_chunk,
+                                         local_load_buffer + i * load_granularity, q_params);
+                quantize::store_chunk_values(global_output + elem,
+                                             local_dequant_buffer + i * T_per_chunk, T_per_chunk);
+            }
+            q_ptr += load_advance;
+            g_ptr += group_step * group_bytes;
+            elem += store_step_stride;
+        }
+        return;
+    }
+
     /*
     Note: Splitting this loop in half gave about 3-5% performance increase for reasons that aren't
     totally clear to me, so this is a deliberately weird code structure.
@@ -154,11 +231,13 @@ DS_D_INLINE void _to_global(T* global_output,
         const int64_t elem_id_iter_true = chunk_id_iter * elems_per_chunk + elem_id_iter_chunk;
 
         if (elem_id_iter_true < total_elems && elem_id_iter_chunk < elems_per_chunk) {
-            // printf("elem_id_iter_padding %lld chunk_id_iter %lld elem_id_iter_chunk %lld elem_id_iter_true %lld\n", 
+            // printf("elem_id_iter_padding %lld chunk_id_iter %lld elem_id_iter_chunk %lld elem_id_iter_true %lld\n",
             //     elem_id_iter_padding, chunk_id_iter, elem_id_iter_chunk, elem_id_iter_true);
             // mem_access::load_global<load_granularity>(local_load_buffer + i * load_granularity,
             //                                           load_base + i * load_step_stride);
-            const int64_t quant_step = (i * load_step_stride) * (8 / numBits) / elems_per_group * params_size;
+            const int64_t quant_step =
+                ((load_thread_elem + i * step_elems) / elems_per_group -
+                 load_thread_elem / elems_per_group) * params_size;
 
             mem_access::load_global<load_granularity>(local_load_buffer + i * load_granularity,
                                                       load_base + i * load_step_stride + quant_step);
@@ -249,7 +328,18 @@ DS_D_INLINE void _to_global_ht(T* global_output,
 
     const int params_size = (sizeof(T) < 4) ? 2 * sizeof(float) : (qType == Type::Asymmetric ? 2 : 1) * sizeof(float);
 
-    const int64_t quan_offset_base = ((load_block_offset + load_thread_offset) * (8 / numBits) / elems_per_group + 1) * params_size;
+    // ROCm/DCU port: keep the absolute element position of this thread's first
+    // load. The upstream code approximated the number of complete groups crossed
+    // by iteration `i` as `(i * step) / elems_per_group`, which is only equal to
+    // floor((base + i * step) / elems_per_group) - floor(base / elems_per_group)
+    // when `elems_per_group` divides the per-iteration element stride (2048 for
+    // fp32 data). For any other group size the inline parameter blocks are
+    // skipped by the wrong amount, shifting every subsequent q-byte read by one
+    // 4-byte parameter and decoding garbage (~0.2 -> ~0.7 RMAE).
+    const int64_t load_thread_elem =
+        (load_block_offset + load_thread_offset) * (8 / numBits);
+    const int64_t quan_offset_base =
+        (load_thread_elem / elems_per_group + 1) * params_size;
 
     // const int64_t quant_offset = (qType == Type::Asymmetric ? 2 : 1) * sizeof(float);
 
@@ -281,7 +371,10 @@ DS_D_INLINE void _to_global_ht(T* global_output,
         if (elem_id_iter_true < total_elems && elem_id_iter_chunk < elems_per_chunk) {
             // mem_access::load_global<load_granularity>(local_load_buffer + i * load_granularity,
             //                                           load_base + i * load_step_stride);
-            const int64_t quant_step = (i * load_step_stride) * (8 / numBits) / elems_per_group * params_size;
+            const int64_t step_elems = (int64_t)load_step_stride * (8 / numBits);
+            const int64_t quant_step =
+                ((load_thread_elem + i * step_elems) / elems_per_group -
+                 load_thread_elem / elems_per_group) * params_size;
 
             mem_access::load_global<load_granularity>(local_load_buffer + i * load_granularity,
                                                       load_base + i * load_step_stride + quant_step);
@@ -301,7 +394,11 @@ DS_D_INLINE void _to_global_ht(T* global_output,
         const int64_t elem_id_iter_chunk = elem_id_iter_padding % elems_per_chunk_padding;
         const int64_t elem_id_iter_true = chunk_id_iter * elems_per_chunk + elem_id_iter_chunk;
 
-        if (elem_id_iter_true < total_elems && elem_id_iter_chunk < elems_per_chunk) {
+        const bool valid =
+            elem_id_iter_true < total_elems && elem_id_iter_chunk < elems_per_chunk;
+
+        T* iteration_cast = local_dequant_buffer + i * T_per_chunk;
+        if (valid) {
             // TODO(cmikeh2): Can we amortize this division? Perform once on the first iteration and
             // use indexing math to do division free interpolation of the successive groups?
             // const int group_index = elem_id_iter / elems_per_group;
@@ -310,19 +407,29 @@ DS_D_INLINE void _to_global_ht(T* global_output,
             const int64_t group_offset = group_index * (params_size + elems_per_group / (8 / numBits));
             Params<qType, numBits> q_params((float*)(data + group_offset), 0);
 
-            chunk<T, numBits, qType>(local_dequant_buffer + i * T_per_chunk,
+            chunk<T, numBits, qType>(iteration_cast,
                                      local_load_buffer + i * load_granularity,
                                      q_params);
-            T* iteration_cast = local_dequant_buffer + i * T_per_chunk;
-            hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
-            hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
-            hadamard_inverse_scale_32(iteration_cast, T_per_chunk);
+        } else {
+            // The inverse transform is shared by kNWarps lanes; every lane of
+            // the 32-element block must issue the same __shfl_xor_sync
+            // sequence.  A lane outside the chunk contributes zeros, matching
+            // the zero padding the encoder applied before its forward
+            // transform.
+#pragma unroll
+            for (int k = 0; k < T_per_chunk; k++) iteration_cast[k] = T(0.0f);
+        }
+
+        hadamard_mult_thread_quant<kLogNElts, kNChunks>(iteration_cast);
+        hadamard_mult_warp_quant<kLogWarpSize, 0, kNChunks, kNElts>(iteration_cast);
+        hadamard_inverse_scale_32(iteration_cast, T_per_chunk);
+
+        if (valid) {
             const int valid_values = static_cast<int>(min(
                 static_cast<int64_t>(T_per_chunk),
                 elems_per_chunk - elem_id_iter_chunk));
             quantize::store_chunk_values(
-                global_output + elem_id_iter_true,
-                local_dequant_buffer + i * T_per_chunk, valid_values);
+                global_output + elem_id_iter_true, iteration_cast, valid_values);
         }
     }
 }
