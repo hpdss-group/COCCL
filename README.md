@@ -42,6 +42,15 @@ accuracy.
   COCCL autotuning selects only the high-level OneShot, TwoShot, or TripleShot
   compressed recipe.
 
+## DCU Port (ROCm/HIP)
+
+The `coccl_dcu` branch ports this compression layer to RCCL 2.22.3 + HIP
+(Hygon DCU, gfx936). It is a layer branch and cannot be built standalone:
+put an RCCL 2.22.3 source tree in `dcu/rccl-fork`, run `./dcu/prepare.sh`,
+then `cd dcu/rccl-fork && make new`. Build, configuration, deviations, and
+measured speedups are in [COCCL-DCU.md](COCCL-DCU.md); assembly details are
+in [dcu/README.md](dcu/README.md).
+
 ## Quick Start
 
 ### Requirements

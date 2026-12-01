@@ -17,7 +17,9 @@ RCCL 核心本身（L0）不在本分支里：它由 AMD RCCL + 海光 DTK 补�
 
 ```bash
 # 1) 取一份 RCCL 2.22.3 源码，放到预留位置（或任意目录）
-git clone <custom-rccl 地址> -b r-coccl-2.22.3 dcu/rccl-fork
+#    SourceFind 内部 Git（不在 GitHub）：OpenDAS/custom-rccl，分支 r-coccl-2.22.3
+git clone http://developer.sourcefind.cn/codes/OpenDAS/custom-rccl.git \
+    -b r-coccl-2.22.3 dcu/rccl-fork
 #    也可以复制一份现成的 RCCL 2.22.3 源码树到 dcu/rccl-fork
 
 # 2) 组装：打 L1 补丁 + 放入 L2 层
