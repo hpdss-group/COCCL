@@ -6,7 +6,7 @@ COCCL 是一个面向压缩的 GPU 集合通信库，旨在简化定制压缩算
 
 例如，使用 SDP4Bit 时，相比 FP32 通信，COCCL 在 AllReduce、ReduceScatter、AllGather 和 AllToAll 上最高分别可获得 2.60 倍、2.58 倍、5.66 倍和 4.92 倍加速。在端到端三维并行训练中，COCCL 在保持模型精度的同时，最高可将训练吞吐提升 1.24 倍。
 
-(C) 2025 中国科学院计算技术研究所。详见项目顶层目录中的 [COPYRIGHT](LICENSE.txt)。
+(C) 2025 中国科学院计算技术研究所。COCCL 自有代码详见项目顶层目录中的 [LICENSE-COCCL.txt](LICENSE-COCCL.txt)，上游 NCCL 代码见 [LICENSE.txt](LICENSE.txt)。
 
 - 开发者：刘星辰、孔昊然、刘嫚、田行健、樊浩哲、孙大然、魏征、赵李阳、杨锦武
 
