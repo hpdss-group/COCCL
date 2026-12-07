@@ -28,6 +28,13 @@ accuracy.
 
 - Advisors: [Dingwen Tao](https://www.dingwentao.com/), [Guangming Tan](https://tanniu.github.io/), [Hairui Zhao](https://hairui-zhao.github.io/)
 
+## Platform Ports
+
+- **Hygon DCU (ROCm/HIP):** COCCL has been ported to Hygon DCUs and is
+  included in Hygon's Guanghe software stack. The ROCm/HIP port,
+  R-COCCL, is maintained in Hygon's official repository:
+  https://github.com/HYGON-AI/R-COCCL-das
+
 ## Current Release
 
 - The backend is NCCL 2.31.2. Release builds and A800 validation use CUDA
@@ -66,7 +73,7 @@ accuracy.
 To build the COCCL library:
 
 ```shell
-git clone https://github.com/hpdps-group/COCCL.git
+git clone https://github.com/hpdss-group/COCCL.git
 chmod 777 -R COCCL
 cd COCCL
 make -j src.build
