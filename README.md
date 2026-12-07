@@ -34,6 +34,7 @@ accuracy.
   included in Hygon's Guanghe software stack. The ROCm/HIP port,
   R-COCCL, is maintained in Hygon's official repository:
   https://github.com/HYGON-AI/R-COCCL-das
+  The compression codec plugins for R-COCCL (DietGPU lossless and SDP4Bit) are maintained in a companion repository: https://github.com/hpdss-group/coccl-codecs-dcu
 
 ## Current Release
 
