@@ -31,7 +31,7 @@ accuracy.
 ## Platform Ports
 
 - **Hygon DCU (ROCm/HIP):** COCCL has been ported to Hygon DCUs and is
-  included in Hygon's Guanghe software stack. The ROCm/HIP port,
+  included in the HYGON Industry Ecological Cooperation Organization (HIECO) ecosystem. The ROCm/HIP port,
   R-COCCL, is maintained in Hygon's official repository:
   https://github.com/HYGON-AI/R-COCCL-das
   The compression codec plugins for R-COCCL (DietGPU lossless and SDP4Bit) are maintained in a companion repository: https://github.com/hpdss-group/coccl-codecs-dcu
