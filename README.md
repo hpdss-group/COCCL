@@ -21,7 +21,7 @@ respectively, compared with FP32 communication. In end-to-end 3D-parallel
 training, COCCL improves throughput by up to 1.24x while maintaining model
 accuracy.
 
-(C) 2025 by Institute of Computing Technology, Chinese Academy of Sciences. See [COPYRIGHT](LICENSE.txt) in the top-level directory.
+(C) 2025 by Institute of Computing Technology, Chinese Academy of Sciences. See [LICENSE-COCCL.txt](LICENSE-COCCL.txt) for COCCL's own code and [LICENSE.txt](LICENSE.txt) for the upstream NCCL code, both in the top-level directory.
 
 
 - Developers: Xingchen Liu, Haoran Kong, Man Liu, Xingjian Tian, Haozhe Fan, Daran Sun, Zheng Wei, Liyang Zhao, Jingwu Yang
