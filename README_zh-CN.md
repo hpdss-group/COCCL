@@ -12,6 +12,10 @@ COCCL 是一个面向压缩的 GPU 集合通信库，旨在简化定制压缩算
 
 - 顾问：[陶鼎文](https://www.dingwentao.com/)、[谭光明](https://tanniu.github.io/)、[赵海睿](https://hairui-zhao.github.io/)
 
+## 平台移植
+
+- **海光 DCU（ROCm/HIP）**：COCCL 已移植到海光 DCU 平台，并纳入海光光合软件栈。ROCm/HIP 版本 R-COCCL 在海光官方仓库维护：https://github.com/HYGON-AI/R-COCCL-das
+
 ## 当前版本
 
 - 后端为 NCCL 2.31.2，发布构建和 A800 验收使用 CUDA 12.8。
@@ -43,7 +47,7 @@ COCCL 是一个面向压缩的 GPU 集合通信库，旨在简化定制压缩算
 构建 COCCL 库：
 
 ```shell
-git clone https://github.com/hpdps-group/COCCL.git
+git clone https://github.com/hpdss-group/COCCL.git
 chmod 777 -R COCCL
 cd COCCL
 make -j src.build
