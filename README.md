@@ -24,7 +24,7 @@ accuracy.
 (C) 2025 by Institute of Computing Technology, Chinese Academy of Sciences. See [COPYRIGHT](LICENSE.txt) in the top-level directory.
 
 
-- Developers: Xingchen Liu, Haoran Kong, Man Liu, Xingjian Tian, Daran Sun, Zheng Wei, Liyang Zhao, Jingwu Yang
+- Developers: Xingchen Liu, Haoran Kong, Man Liu, Xingjian Tian, Haozhe Fan, Daran Sun, Zheng Wei, Liyang Zhao, Jingwu Yang
 
 - Advisors: [Dingwen Tao](https://www.dingwentao.com/), [Guangming Tan](https://tanniu.github.io/), [Hairui Zhao](https://hairui-zhao.github.io/)
 
