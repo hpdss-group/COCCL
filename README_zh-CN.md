@@ -10,7 +10,7 @@ COCCL 是一个面向压缩的 GPU 集合通信库，旨在简化定制压缩算
 
 - 开发者：刘星辰、孔昊然、刘嫚、田行健、樊浩哲、孙大然、魏征、赵李阳、杨锦武
 
-- 顾问：[陶鼎文](https://www.dingwentao.com/)、[谭光明](https://tanniu.github.io/)、[赵海睿](https://hairui-zhao.github.io/)
+- 顾问：[陶鼎文](https://people.ucas.edu.cn/~tdw)、[谭光明](https://people.ucas.edu.cn/~tgm)、[赵海睿](https://hairui-zhao.github.io/)
 
 ## 平台移植
 
