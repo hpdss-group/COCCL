@@ -411,3 +411,9 @@ export NCCL_DEBUG_SUBSYS=COCCL_TUNING
   url={https://arxiv.org/abs/2604.24088}
 }
 ```
+
+## 许可
+
+本仓库是 [NVIDIA NCCL](https://github.com/NVIDIA/nccl) 的 fork。上游 NCCL 代码仍适用 NVIDIA 的许可条款，见 [LICENSE.txt](LICENSE.txt)（大部分文件为 Apache-2.0，部分为 BSD 3-Clause，以各文件头部标注为准），NVTX 组件见 [ThirdPartyNotices.txt](ThirdPartyNotices.txt)。
+
+COCCL 自有代码（包括 `src/coccl-extend` 下的压缩层）按 [LICENSE-COCCL.txt](LICENSE-COCCL.txt) 中的 BSD 3-Clause 许可发布；上游 NCCL 代码继续适用其自身许可。
