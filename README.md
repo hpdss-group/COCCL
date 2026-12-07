@@ -487,3 +487,9 @@ End-to-end training preserves validation loss while improving throughput:
   url={https://arxiv.org/abs/2604.24088}
 }
 ```
+
+## License
+
+This repository is a fork of [NVIDIA NCCL](https://github.com/NVIDIA/nccl). The upstream NCCL code remains under NVIDIA's license terms in [LICENSE.txt](LICENSE.txt) (Apache-2.0 for most files, BSD 3-Clause for parts, as marked in the individual files), and the NVTX components are covered by [ThirdPartyNotices.txt](ThirdPartyNotices.txt).
+
+COCCL's own code, including the compression layer under `src/coccl-extend`, is released under the BSD 3-Clause License in [LICENSE-COCCL.txt](LICENSE-COCCL.txt). The upstream NCCL license continues to apply to the NCCL code.
