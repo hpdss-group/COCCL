@@ -15,6 +15,7 @@ COCCL 是一个面向压缩的 GPU 集合通信库，旨在简化定制压缩算
 ## 平台移植
 
 - **海光 DCU（ROCm/HIP）**：COCCL 已移植到海光 DCU 平台，并纳入海光光合软件栈。ROCm/HIP 版本 R-COCCL 在海光官方仓库维护：https://github.com/HYGON-AI/R-COCCL-das
+  R-COCCL 的通信压缩编解码插件（DietGPU 无损与 SDP4Bit）维护在配套仓库：https://github.com/hpdss-group/coccl-codecs-dcu
 
 ## 当前版本
 
