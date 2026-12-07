@@ -26,7 +26,7 @@ accuracy.
 
 - Developers: Xingchen Liu, Haoran Kong, Man Liu, Xingjian Tian, Haozhe Fan, Daran Sun, Zheng Wei, Liyang Zhao, Jingwu Yang
 
-- Advisors: [Dingwen Tao](https://www.dingwentao.com/), [Guangming Tan](https://tanniu.github.io/), [Hairui Zhao](https://hairui-zhao.github.io/)
+- Advisors: [Dingwen Tao](https://people.ucas.edu.cn/~tdw), [Guangming Tan](https://people.ucas.edu.cn/~tgm), [Hairui Zhao](https://hairui-zhao.github.io/)
 
 ## Platform Ports
 
